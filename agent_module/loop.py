@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -49,13 +50,21 @@ def _require(key: str) -> Any:
 
 @dataclass(slots=True)
 class Budgets:
-    max_hops: int
+    """Per-turn limits. There is no per-task hop cap: a run goes on while it makes progress."""
+
+    # A runaway-cost backstop counted across resumes, far above any real task.
+    # It is not the stop a looping run meets: `stuck_streak` is.
+    hop_ceiling: int
     wall_clock_s: float
     per_tool_attempts: int
     model_retries: int
     # Consecutive UNPRODUCTIVE hops an unattended run may take before it is called
     # stalled: a continuation, then the finish nudge, then the run ends.
     stall_streak: int
+    # Consecutive tool-calling hops whose every result repeats one already seen
+    # this turn (same tool, same arguments, same result) before the run ends
+    # as `stuck`. Every hop below it draws the repeat nudge.
+    stuck_streak: int
 
     @classmethod
     def load(cls, mode: Mode = "attended") -> Budgets:
@@ -65,11 +74,12 @@ class Budgets:
             RuntimeError: when a key is missing.
         """
         return cls(
-            max_hops=int(_require(f"budgets.{mode}.max_hops")),
+            hop_ceiling=int(_require("budgets.hop_ceiling")),
             wall_clock_s=float(_require(f"budgets.{mode}.wall_clock_s")),
             per_tool_attempts=int(_require("budgets.per_tool_attempts")),
             model_retries=int(_require("budgets.model_retries")),
             stall_streak=int(_require("budgets.stall_streak")),
+            stuck_streak=int(_require("budgets.stuck_streak")),
         )
 
 
@@ -107,31 +117,60 @@ class _State:
     # Consecutive hops that produced no work, unattended only. Bare text is one;
     # so is a hop whose only calls were bookkeeping.
     unproductive_streak: int = 0
-    # Its own latch: fires once near the hop cap, on a schedule and a budget
-    # separate from the streak.
-    near_cap_nudged: bool = False
+    # Every (tool, arguments, ok, result) this turn has seen, hashed: a result
+    # not in it is progress, the same call answering the same thing is not.
+    signatures: set[str] = field(default_factory=set)
+    # Set when a call of the current hop produced a signature not seen before.
+    hop_progressed: bool = False
+    # Consecutive tool-calling hops in which nothing produced a new signature.
+    repeat_streak: int = 0
 
 
-def _unproductive(state: _State, budgets: Budgets, hops_used: int, opener: str) -> tuple[bool, str | None]:
+def _unproductive(state: _State, budgets: Budgets, opener: str) -> tuple[bool, str | None]:
     """Charge one hop that produced no work, and decide what it draws.
 
     Returns `(ended, injected)`: `ended` means the streak is spent and the run is
-    over; `injected` is the nudge to append, or None when no hop is left to act on
-    one. `opener` is what the FIRST hop of a streak says, which differs by what the
-    hop did: nothing at all, or nothing but bookkeeping.
+    over; `injected` is the nudge to append. `opener` is what the FIRST hop of a
+    streak says, which differs by what the hop did: nothing at all, or nothing
+    but bookkeeping. Later hops are told how many are left before the run ends.
     """
     state.unproductive_streak += 1
     if state.unproductive_streak >= budgets.stall_streak:
         return True, None
-    if hops_used >= budgets.max_hops:
-        # Only nudge while a hop remains to act on the nudge.
-        return False, None
-    near_cap = not state.near_cap_nudged and hops_used == budgets.max_hops - 1
-    if state.unproductive_streak > 1 or near_cap:
-        # Only the near-cap latch moves here; the streak escalates on its own schedule.
-        state.near_cap_nudged = state.near_cap_nudged or near_cap
-        return False, prompts.finish_nudge(FINISH_TOOL, budgets.max_hops - hops_used)
+    if state.unproductive_streak > 1:
+        return False, prompts.finish_nudge(FINISH_TOOL, budgets.stall_streak - state.unproductive_streak)
     return False, opener
+
+
+def _witness(state: _State, call: _PartialCall, ok: bool, content: str) -> None:
+    """Record one settled call, marking the hop as progress if it said something new.
+
+    The checklist is bookkeeping, never progress, so `todo_write` is not counted.
+    """
+    if call.name == TODO_TOOL:
+        return
+    args, parse_error = _parse_args(call.arguments)
+    shown = call.arguments if parse_error is not None else json.dumps(args, sort_keys=True)
+    signature = hashlib.sha256(json.dumps([call.name, shown, ok, content]).encode()).hexdigest()
+    if signature not in state.signatures:
+        state.signatures.add(signature)
+        state.hop_progressed = True
+
+
+def _repeated(state: _State) -> tuple[bool, str | None]:
+    """Charge one tool-calling hop to the repeat streak, and decide what it draws.
+
+    Returns `(stuck, injected)`: `stuck` means the run has repeated itself for
+    `stuck_streak` hops in a row; `injected` is the nudge for a hop short of that.
+    """
+    progressed, state.hop_progressed = state.hop_progressed, False
+    if progressed:
+        state.repeat_streak = 0
+        return False, None
+    state.repeat_streak += 1
+    if state.repeat_streak >= state.budgets.stuck_streak:
+        return True, None
+    return False, prompts.repeat_nudge()
 
 
 def _changes_the_world(name: str | None, by_name: dict[str, ToolSpec]) -> bool:
@@ -197,7 +236,8 @@ async def run_turn(
     reminded = False
 
     while True:
-        if hops_used >= budgets.max_hops:
+        if hops_used >= budgets.hop_ceiling:
+            yield StatusEvent(label=f"stopped at the {budgets.hop_ceiling}-hop safety ceiling")
             yield DoneEvent(reason="max_hops")
             return
         remaining = deadline - time.monotonic()
@@ -211,7 +251,7 @@ async def run_turn(
         reattempt = False
         if charged:
             hops_used += 1
-            yield BudgetEvent(hops_used=hops_used, hops_max=budgets.max_hops)
+            yield BudgetEvent(hops_used=hops_used, hops_max=budgets.hop_ceiling)
 
         # Injected here and nowhere else: at the top of a hop the previous hop's
         # tool results are already in `messages`, the ordering the API requires.
@@ -219,6 +259,11 @@ async def run_turn(
         if steer is not None:
             for said in await steer():
                 messages.append({"role": "user", "content": said})
+                # The human said something new, so the evidence starts again: a
+                # check they just asked for ("look again") is not a repeat. The
+                # hop ceiling and wall clock still bound the run.
+                state.signatures.clear()
+                state.repeat_streak = 0
 
         if mode == "unattended":
             # Replaced in place, never appended: one copy of the list, carried where
@@ -260,7 +305,7 @@ async def run_turn(
                         yield DoneEvent(reason="stalled_progress")
                         return
 
-                    ended, injected = _unproductive(state, budgets, hops_used, prompts.continue_nudge(FINISH_TOOL))
+                    ended, injected = _unproductive(state, budgets, prompts.continue_nudge(FINISH_TOOL))
                     if ended:
                         yield DoneEvent(reason="stalled_progress")
                         return
@@ -289,6 +334,7 @@ async def run_turn(
                 )
 
                 names: dict[str, str] = {}
+                state.hop_progressed = False
                 wrote_list = False
                 did_work = False
                 for batch in _batch_by_readonly(calls, by_name):
@@ -310,10 +356,21 @@ async def run_turn(
                 if wrote_list:
                     reminded = False
 
+                # A hop that only repeats calls it already made, to the same answers,
+                # has learned nothing; finish_task landing outranks the verdict.
                 # Writing the list this loop just ASKED for is neither work nor a stall:
                 # charging it would scold the run for doing what it was told.
-                if mode == "unattended" and not worked and not answered_reminder:
-                    ended, injected = _unproductive(state, budgets, hops_used, prompts.bookkeeping_nudge(FINISH_TOOL))
+                if worked and not state.finished:
+                    stuck, injected = _repeated(state)
+                    if stuck:
+                        yield StatusEvent(label="stuck: the same calls kept returning the same results")
+                        yield DoneEvent(reason="stuck")
+                        return
+                    if injected is not None:
+                        messages.append({"role": "user", "content": injected})
+                        yield UserEvent(text=injected, source="system")
+                elif mode == "unattended" and not worked and not answered_reminder:
+                    ended, injected = _unproductive(state, budgets, prompts.bookkeeping_nudge(FINISH_TOOL))
                     if ended:
                         yield DoneEvent(reason="stalled_progress")
                         return
@@ -439,14 +496,14 @@ async def _run_batch(
             if state.repair_available:
                 state.repair_available = False
                 state.repair_pending = True
-            yield _close(call, "invalid_args", parse_error, messages)
+            yield _close(call, "invalid_args", parse_error, state, messages)
             continue
 
         yield ToolCallEvent(id=call.id, name=call.name, args=args)
 
         if call.name not in by_name:
             known = ", ".join(sorted(by_name)) or "none"
-            yield _close(call, "not_found", f"No tool named {call.name!r}. Available: {known}", messages)
+            yield _close(call, "not_found", f"No tool named {call.name!r}. Available: {known}", state, messages)
             continue
 
         cap = state.budgets.per_tool_attempts
@@ -456,6 +513,7 @@ async def _run_batch(
                 call,
                 "upstream_error",
                 f"{call.name} is at its {cap}-attempt cap. Do not call it again; try another approach.",
+                state,
                 messages,
             )
             continue
@@ -523,6 +581,7 @@ async def _settle(
         except Exception:
             logger.exception("could not store the full result of %s", call.name)
 
+    _witness(state, call, envelope.ok, envelope.content)
     messages.append({"role": "tool", "tool_call_id": call.id, "content": envelope.content})
     return ToolResultEvent(
         id=call.id,
@@ -534,8 +593,11 @@ async def _settle(
     )
 
 
-def _close(call: _PartialCall, error_kind: str, message: str, messages: list[dict[str, Any]]) -> ToolResultEvent:
+def _close(
+    call: _PartialCall, error_kind: str, message: str, state: _State, messages: list[dict[str, Any]]
+) -> ToolResultEvent:
     """Close a tool_call with a failure the model can read and act on."""
+    _witness(state, call, False, message)
     messages.append({"role": "tool", "tool_call_id": call.id, "content": message})
     return ToolResultEvent(id=call.id, ok=False, content=message, error_kind=error_kind)
 

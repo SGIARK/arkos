@@ -2001,7 +2001,7 @@ def _session_core(row: Any) -> dict[str, Any]:
         "mode": row["mode"],
         "terminal_reason": row["terminal_reason"],
         "hops_used": row["hops_used"],
-        "hops_max": _budgets_for(row["mode"]),
+        "hops_max": _hop_ceiling(),
     }
 
 
@@ -2189,8 +2189,9 @@ async def _check_unattended_quota(user_id: str) -> None:
         raise ApiError(429, "quota_exceeded", f"{limit} unattended sessions at once is the limit.", retryable=True)
 
 
-def _budgets_for(mode: str) -> int:
-    return int(_cfg(f"budgets.{mode}.max_hops", 0))
+def _hop_ceiling() -> int:
+    """The hop safety ceiling, the same for every mode: there is no per-task cap."""
+    return int(_cfg("budgets.hop_ceiling", 0))
 
 
 def _anon_key() -> str:

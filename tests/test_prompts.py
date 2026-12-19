@@ -91,3 +91,9 @@ def test_the_nudge_lives_here_and_the_loop_uses_it():
     assert prompts.finish_nudge("finish_task", 1).startswith("You have 1 hop left")
     assert "2 hops left" in prompts.finish_nudge("finish_task", 2)
     assert lp.prompts is prompts
+
+
+def test_repeat_nudge_says_what_repeating_again_costs():
+    """The one warning a repeating run gets names the consequence, not just the fact."""
+    nudge = prompts.repeat_nudge()
+    assert "same results" in nudge and "ends the run as stuck" in nudge

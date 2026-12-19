@@ -211,15 +211,29 @@ llm:
   retry_backoff_max_s: 8.0
 
 budgets:
-  # Keyed by sessions.mode. wall_clock_s is seconds of run time.
-  attended:   {max_hops: 6,  wall_clock_s: 300}
-  unattended: {max_hops: 15, wall_clock_s: 1800}
+  # Keyed by sessions.mode. wall_clock_s is seconds of run time. There is no
+  # per-task hop cap: a run goes on while it makes progress (stuck_streak).
+  attended:   {wall_clock_s: 300}
+  unattended: {wall_clock_s: 1800}
+  # A runaway-cost backstop, counted across resumes and both modes, set far
+  # above any real task. It ends the run as max_hops; a looping run meets
+  # stuck_streak long before it.
+  hop_ceiling: 1000
   per_tool_attempts: 3
   model_retries: 3          # consecutive hop re-attempts after the client gives up
   # Consecutive UNPRODUCTIVE hops an unattended run may take before it ends
   # stalled_progress: bare text, or a hop whose only calls were `todo_write`.
   # The first draws a continuation, the second the finish nudge, the third ends it.
   stall_streak: 3
+  # Consecutive tool-calling hops in which every call repeats one already made
+  # this turn, same tool, same arguments, same result, before the run ends as
+  # stuck. The first draws a nudge, the second ends it. `todo_write` is neither
+  # progress nor a repeat, and a bare-text hop leaves this streak where it was.
+  # A message from the human mid-run starts the evidence again. A poll that
+  # answers the same thing twice in a row IS a repeat: waiting belongs in one
+  # call that waits, or in a finish a person resumes. Runs are never unlimited:
+  # hop_ceiling and wall_clock_s still end them.
+  stuck_streak: 2
 
 tools:
   # DESTRUCTIVE TOOLS: what autopilot will not do on its own (11.11.2).
