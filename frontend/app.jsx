@@ -159,7 +159,7 @@ function App() {
       <div className="app no-ambient">
         <div className="rail">
           <div className="mark">
-            <span className="glyph">b</span>
+            <span className="glyph">A</span>
             <span className="pip" />
           </div>
           <nav>
