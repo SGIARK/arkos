@@ -37,6 +37,7 @@ from db.ids import as_uuid as _uuid
 from harness_module import approvals, hands, leases, lifecycle, memory, store, system_log, workspace
 from harness_module import session_log as slog
 from harness_module.stream import stream
+from model_module import context
 from tool_module import registry
 from tool_module.envelope import ResultEnvelope, ToolContext, ToolSpec, ToolUnavailable
 from tool_module.sandbox import manager as sandbox_manager
@@ -134,19 +135,23 @@ def _cleared_text(ref: str) -> str:
 
 
 def _input_budget() -> int:
-    """Returns the tokens available for the view: the context window less the output reserve."""
-    return max(0, int(_cfg("llm.context_window", 0)) - int(_cfg("llm.max_tokens", 0)))
+    """Returns the tokens available for the view: the usable input capacity.
+
+    The context window less the (clamped) output reserve less the safety margin, the
+    same arithmetic the loop compacts against.
+    """
+    return context.capacity_from(
+        int(_cfg("llm.context_window", 0)),
+        int(_cfg("llm.max_tokens", 0)),
+        int(_cfg("context.safety_margin_tokens", context.DEFAULT_SAFETY_MARGIN_TOKENS)),
+        float(_cfg("context.max_output_fraction", context.DEFAULT_MAX_OUTPUT_FRACTION)),
+    ).usable
 
 
 def _estimate_tokens(messages: list[dict[str, Any]]) -> int:
-    """Estimates the view's size in tokens, from a character-per-token ratio."""
-    chars = 0
-    for message in messages:
-        chars += len(str(message.get("content") or ""))
-        for call in message.get("tool_calls") or []:
-            function = call.get("function") or {}
-            chars += len(str(function.get("name") or "")) + len(str(function.get("arguments") or ""))
-    return int(chars / max(1, int(_cfg("context.chars_per_token", 4))))
+    """Estimates the view's size in tokens, template overhead included; the tool specs are the loop's to add."""
+    per_token = max(1, int(_cfg("context.chars_per_token", context.DEFAULT_CHARS_PER_TOKEN)))
+    return context.estimate_tokens(messages, per_token=per_token)
 
 
 async def fold(

@@ -35,6 +35,8 @@ DoneReason = Literal[
     # ended with no `done`.
     "internal_error",
     "context_overflow",
+    # The REPLY hit its token limit (finish_reason "length"); the input fit.
+    "output_truncated",
     "cancelled",
     "interrupted",
 ]
@@ -48,6 +50,7 @@ TERMINAL_REASONS: frozenset[str] = frozenset(
         "model_error",
         "internal_error",
         "context_overflow",
+        "output_truncated",
         "cancelled",
         "interrupted",
     }

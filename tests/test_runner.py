@@ -996,6 +996,8 @@ def tiny_window(monkeypatch):
         return {
             "llm.context_window": 3280,
             "llm.max_tokens": 400,
+            # No margin, so the numbers above keep their meaning across the prompt's growth.
+            "context.safety_margin_tokens": 0,
             "context.recovery_threshold": 0.8,
             "context.chars_per_token": 4,
         }.get(key, default)
@@ -1355,3 +1357,75 @@ async def test_a_human_answered_approval_renders_no_badge():
         await sink._approve("mcp_GMAIL_SEND_EMAIL", {})
 
     assert sink._queue.empty(), "a park is not an auto-approval and must not badge"
+
+
+# --- compaction keeps the record whole --------------------------------------------
+
+_SMALL_CONTEXT = {"llm.context_window": 12000, "llm.max_tokens": 8192}
+
+
+@pytest.fixture
+def small_context(monkeypatch):
+    """One small context limit, seen by the fold, the loop's window and the client alike."""
+    from agent_module import compaction
+    from model_module import context
+
+    for module in (runner, compaction, context):
+        real = module._cfg
+        monkeypatch.setattr(module, "_cfg", lambda k, d=None, real=real: _SMALL_CONTEXT.get(k, real(k, d)))
+    return compaction.Window.from_config()
+
+
+async def test_drive_compacts_a_long_session_and_keeps_its_history(monkeypatch, small_context):
+    """The acceptance test: past 80% the run compacts to 40%, answers, and the log is untouched."""
+    from agent_module import prompts
+
+    session_id = await _session()
+    for i in range(4):
+        await slog.append(session_id, UserEvent(text=f"question {i} " + "q" * 1600))
+        await slog.append(session_id, ContentEvent(text=f"answer {i} " + "a" * 1600))
+    request = "REQUEST-77: total the March receipts"
+    await slog.append(session_id, UserEvent(text=request))
+    before = [(e.seq, e.event.payload()) for e in await slog.get_events(session_id)]
+
+    sent: list[tuple[list[dict], list | None]] = []
+    hops = [_call("grep", '{"q": "receipt"}', id="g1"), _text("the total is 12")]
+
+    def generate(messages, tools=None, **kw):
+        summary = messages[0].get("content") == prompts.SUMMARY_SYSTEM
+        if not summary:
+            sent.append(([dict(m) for m in messages], tools))
+        deltas = _text("SUMMARY of the earlier questions") if summary else (hops.pop(0) if hops else _text("done"))
+
+        async def gen():
+            for d in deltas:
+                yield d
+
+        return gen()
+
+    async def manifest(user_id, mcp=None, session_id=None):
+        return runner.registry.Manifest(specs=[ToolSpec(name="grep", readonly=True)])
+
+    def bind(ctx, **kw):
+        async def dispatch(name, args):
+            return ok("receipt line\n" * 600)
+
+        return dispatch
+
+    monkeypatch.setattr(mc, "generate", generate)
+    monkeypatch.setattr(runner.registry, "manifest", manifest)
+    monkeypatch.setattr(runner.registry, "bind", bind)
+
+    await runner.start(session_id)
+    await _settle(session_id)
+
+    window, usable = small_context, small_context.capacity.usable
+    assert window.measure(*sent[0]) < window.compact_at * usable, "the run started under the threshold"
+    assert window.measure(*sent[1]) <= window.compact_to * usable, "the compacted call is at most 40%"
+    assert {"role": "user", "content": request} in sent[1][0]
+    after = await slog.get_events(session_id)
+    assert [(e.seq, e.event.payload()) for e in after[: len(before)]] == before, "the stored history is untouched"
+    assert [e.event.reason for e in after if e.event.kind == "done"] == ["turn_end"]
+    assert any(e.event.kind == "view_transform" for e in after[len(before) :]), "the compaction is on the record"
+    refolded = (await runner.fold(await runner.load(session_id))).messages
+    assert all(any(f"question {i} " in str(m["content"]) for m in refolded) for i in range(4))

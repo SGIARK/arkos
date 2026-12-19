@@ -573,6 +573,7 @@ const REASON_LABEL = {
   max_hops: "out of hops",
   wall_clock: "out of time",
   context_overflow: "context full",
+  output_truncated: "reply cut off",
   interrupted: "interrupted",
 };
 

@@ -31,6 +31,7 @@ from openai import (
 )
 
 from config_module.loader import cfg as _cfg
+from model_module import context
 from model_module.errors import ModelError
 
 logger = logging.getLogger(__name__)
@@ -138,19 +139,26 @@ _TERMINAL = (
 _OVERFLOW_CODE = "context_length_exceeded"
 _OVERFLOW_TEXT = re.compile(
     r"context[ _-]?length|maximum context|context window|too many tokens|reduce the length|"
-    r"longer than the model|input is too long",
+    r"longer than the model|input is too long|prompt is too long|"
+    r"exceeds? the maximum (allowed )?(length|number of tokens)|"
+    r"input tokens? exceeds?|(input|prompt) (length|tokens?) .{0,40}exceeds?",
     re.IGNORECASE,
 )
+_PAYLOAD_TOO_LARGE = 413
+# The server ran out of KV cache or memory: compacting the input is not the
+# fix, and calling it an input overflow would hide what happened.
+_CAPACITY_TEXT = re.compile(r"kv[ _-]?cache|token[ _-]?pool|out of memory|\boom\b", re.IGNORECASE)
 
 
 def _is_context_overflow(exc: Exception) -> bool:
-    """Return True when a 400 is the request being too long rather than malformed."""
+    """Return True when a 400 is the request's INPUT being too long rather than malformed."""
     if getattr(exc, "code", None) == _OVERFLOW_CODE:
         return True
     body = getattr(exc, "body", None)
     if isinstance(body, dict) and body.get("error", {}).get("code") == _OVERFLOW_CODE:
         return True
-    return bool(_OVERFLOW_TEXT.search(str(exc)))
+    text = str(exc)
+    return bool(_OVERFLOW_TEXT.search(text)) and not _CAPACITY_TEXT.search(text)
 
 
 def _classify(exc: Exception, source: Source) -> ModelError:
@@ -170,7 +178,7 @@ def _classify(exc: Exception, source: Source) -> ModelError:
             retry_after=_retry_after(exc),
         )
     if isinstance(exc, _TERMINAL):
-        if isinstance(exc, BadRequestError) and _is_context_overflow(exc):
+        if isinstance(exc, (BadRequestError, UnprocessableEntityError)) and _is_context_overflow(exc):
             # Its own kind: the loop recovers from this one by shrinking the view.
             return ModelError(
                 f"the request exceeded the context window: {exc}", retryable=False, kind="context_overflow", cause=exc
@@ -179,6 +187,10 @@ def _classify(exc: Exception, source: Source) -> ModelError:
         return ModelError(f"model rejected the request: {exc}", retryable=False, kind=kind, cause=exc)
     if isinstance(exc, InternalServerError):
         return ModelError(f"model server error: {exc}", retryable=True, kind="server_error", cause=exc)
+    if isinstance(exc, APIStatusError) and exc.status_code == _PAYLOAD_TOO_LARGE:
+        return ModelError(
+            f"the request exceeded the context window: {exc}", retryable=False, kind="context_overflow", cause=exc
+        )
     if isinstance(exc, APIStatusError):
         retryable = exc.status_code >= 500
         return ModelError(
@@ -293,7 +305,8 @@ async def _stream_once(
     kwargs: dict[str, Any] = {
         "model": str(_cfg("llm.model_name", "")),
         "messages": list(messages),
-        "max_tokens": int(_cfg("llm.max_tokens", 8192)),
+        # Clamped, so a reserve above the serving cap cannot consume the whole window.
+        "max_tokens": context.capacity().output_reserve,
         "temperature": float(_cfg("llm.temperature", 0.7)),
         "stream": True,
         # Streamed calls report no usage without this.
