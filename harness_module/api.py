@@ -291,6 +291,12 @@ _UPLOAD_CHUNK = 1024 * 1024
 
 # Events per read while a stream catches up on the log.
 _BACKLOG_PAGE = 1000
+
+# Events per page of GET /sessions/{id}/history when `harness.snapshot_events` is
+# unset (a page is the same size as the snapshot), and the most one page may ask for.
+_HISTORY_PAGE = 200
+_HISTORY_PAGE_MAX = 1000
+
 JsonBody = Body(...)
 UploadedFile = File(...)
 UploadedPath = Form(default=None)
@@ -698,7 +704,27 @@ async def get_session(session_id: str, user_id: str = CurrentUser) -> dict[str, 
         # What this session may see and write, fixed at creation.
         "claims": claims,
         "recent_events": [_wire(e) for e in events],
+        # Where the snapshot stops, and whether GET .../history has more before it.
+        "oldest_seq": events[0].seq if events else None,
+        "has_before": bool(events) and await slog.has_before(session_id, events[0].seq),
     }
+
+
+@app.get("/sessions/{session_id}/history")
+async def session_history(
+    session_id: str, before: int, limit: int | None = None, user_id: str = CurrentUser
+) -> dict[str, Any]:
+    """Return the shown events just before seq `before`, for scrolling back.
+
+    The snapshot holds only the tail; the reader prepends these pages until
+    `has_before` is false, which is the oldest saved event.
+    """
+    await _owned_session(session_id, user_id)
+    if before < 1:
+        raise ApiError(400, "invalid_request", "`before` is a seq, 1 or more.")
+    page_size = limit if limit is not None else int(_cfg("harness.snapshot_events", _HISTORY_PAGE))
+    events, earlier = await slog.events_before(session_id, before, max(1, min(page_size, _HISTORY_PAGE_MAX)))
+    return {"events": [_wire(e) for e in events], "has_before": earlier}
 
 
 @app.get("/projects")

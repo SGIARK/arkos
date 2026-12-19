@@ -19,7 +19,7 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
 from agent_module import prompts
-from agent_module.events import ContentEvent, DoneEvent, ToolCallEvent, UserEvent
+from agent_module.events import BudgetEvent, ContentEvent, DoneEvent, ToolCallEvent, UserEvent
 from db import pool
 from harness_module import api, approvals, jwt_utils, leases, lifecycle, runner, store
 from harness_module import session_log as slog
@@ -505,6 +505,83 @@ async def test_the_snapshot_carries_the_mode_and_the_recent_events(client):
     assert body["mode"] == "attended", "the snapshot dropped the mode"
     assert body["hops_max"] == 6
     assert [e["kind"] for e in body["recent_events"]] == ["user", "content"]
+
+
+async def _conversation(session_id: str, turns: int) -> list[int]:
+    """Append `turns` request/reply pairs, each with a budget row the transcript hides; return the shown seqs."""
+    shown: list[int] = []
+    for turn in range(turns):
+        shown.append((await slog.append(session_id, UserEvent(text=f"request {turn}"))).seq)
+        await slog.append(session_id, BudgetEvent(hops_used=turn, hops_max=turns))
+        shown.append((await slog.append(session_id, ContentEvent(text=f"reply {turn}"))).seq)
+    return shown
+
+
+async def test_session_history_scrolls_from_the_snapshot_back_to_the_oldest_request(client, monkeypatch):
+    """Reopen, then page back: every shown event once, in order, ending at the first request."""
+    monkeypatch.setattr(
+        api, "_cfg", lambda key, default=None: 4 if key == "harness.snapshot_events" else _real_cfg(key, default)
+    )
+    user_id = await _signed_in(client)
+    session_id = await _session_for(user_id)
+    shown = await _conversation(session_id, turns=6)
+
+    snapshot = (await client.get(f"/sessions/{session_id}")).json()
+    assert snapshot["has_before"] is True
+    assert snapshot["oldest_seq"] == snapshot["recent_events"][0]["seq"]
+
+    read = [e["seq"] for e in snapshot["recent_events"] if e["kind"] != "budget"]
+    cursor, earlier = snapshot["oldest_seq"], snapshot["has_before"]
+    while earlier:
+        page = (await client.get(f"/sessions/{session_id}/history?before={cursor}")).json()
+        assert 0 < len(page["events"]) <= 4
+        read = [e["seq"] for e in page["events"]] + read
+        cursor, earlier = page["events"][0]["seq"], page["has_before"]
+
+    assert read == shown, "no gaps, no repeats, and the oldest request is reachable"
+    assert (await client.get(f"/sessions/{session_id}/history?before={cursor}")).json() == {
+        "events": [],
+        "has_before": False,
+    }
+
+
+async def test_get_session_reports_nothing_before_a_short_transcript(client):
+    user_id = await _signed_in(client)
+    session_id = await _session_for(user_id)
+    await _conversation(session_id, turns=2)
+
+    snapshot = (await client.get(f"/sessions/{session_id}")).json()
+
+    assert snapshot["has_before"] is False
+    assert snapshot["oldest_seq"] == snapshot["recent_events"][0]["seq"]
+
+
+async def test_session_history_caps_the_page_and_refuses_a_bad_cursor(client):
+    user_id = await _signed_in(client)
+    session_id = await _session_for(user_id)
+    shown = await _conversation(session_id, turns=3)
+
+    page = (await client.get(f"/sessions/{session_id}/history?before={shown[-1] + 1}&limit=2")).json()
+    huge = (await client.get(f"/sessions/{session_id}/history?before={shown[-1] + 1}&limit=999999")).json()
+
+    assert [e["seq"] for e in page["events"]] == shown[-2:]
+    assert page["has_before"] is True
+    assert [e["seq"] for e in huge["events"]] == shown
+    assert (await client.get(f"/sessions/{session_id}/history?before=0")).status_code == 400
+
+
+async def test_session_history_of_another_users_session_reads_as_absent(client):
+    theirs = str(uuid.uuid4())
+    _seeded.append(uuid.UUID(theirs))
+    await pool.execute("INSERT INTO users (id) VALUES ($1)", uuid.UUID(theirs))
+    their_session = await _session_for(theirs)
+    shown = await _conversation(their_session, turns=1)
+
+    await _signed_in(client)
+    response = await client.get(f"/sessions/{their_session}/history?before={shown[-1] + 1}")
+
+    assert response.status_code == 404
+    assert "request 0" not in response.text
 
 
 async def test_a_message_appends_and_starts(client):

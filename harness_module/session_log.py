@@ -194,6 +194,48 @@ async def recent_events(session_id: str, limit: int = 200) -> list[StoredEvent]:
     return [_stored(r) for r in rows]
 
 
+# What the transcript never draws, mirroring the `null` cases of `StreamEvent`
+# in frontend/components.jsx: `todo` and `budget` live in the context panel, and
+# a `source: system` user event is the harness talking to the model. A history
+# page skips them so it is full of rows the reader sees, and "earlier" means
+# something the reader would see.
+_SHOWN = """
+    kind NOT IN ('todo', 'budget')
+    AND NOT (kind = 'user' AND payload ->> 'source' = 'system')
+"""
+
+
+async def events_before(session_id: str, before_seq: int, limit: int) -> tuple[list[StoredEvent], bool]:
+    """Return the last `limit` shown events before `before_seq` in seq order, and whether any shown event is earlier."""
+    rows = await pool.fetch(
+        f"""
+        SELECT seq, ts, kind, version, payload FROM (
+            SELECT seq, ts, kind, version, payload
+              FROM session_events
+             WHERE session_id = $1 AND seq < $2 AND {_SHOWN}
+             ORDER BY seq DESC
+             LIMIT $3
+        ) page ORDER BY seq
+        """,
+        _uuid(session_id),
+        before_seq,
+        limit,
+    )
+    events = [_stored(r) for r in rows]
+    return events, await has_before(session_id, events[0].seq if events else before_seq)
+
+
+async def has_before(session_id: str, seq: int) -> bool:
+    """Whether the session has a shown event before `seq`."""
+    return bool(
+        await pool.fetchval(
+            f"SELECT EXISTS (SELECT 1 FROM session_events WHERE session_id = $1 AND seq < $2 AND {_SHOWN})",
+            _uuid(session_id),
+            seq,
+        )
+    )
+
+
 def _stored(record: asyncpg.Record, event: Event | None = None) -> StoredEvent:
     """The one place that knows `StoredEvent`'s field set.
 

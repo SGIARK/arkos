@@ -188,9 +188,29 @@ function grouped(events) {
   return out;
 }
 
+/* Fold `incoming` into `current` by seq: one row per seq, in seq order. The
+   snapshot, the live stream and the history pages all land through here, so
+   an event two of them carry is shown once. Pure, so a re-run state updater
+   folds the same way twice. */
+function mergeBySeq(current, incoming) {
+  const have = new Set(current.map((e) => e.seq));
+  const fresh = incoming.filter((e) => !have.has(e.seq) && have.add(e.seq));
+  if (!fresh.length) return current;
+  const newest = current.length ? current[current.length - 1].seq : -Infinity;
+  const appended = fresh.every((e) => e.seq > newest);
+  return appended && fresh.length === 1 ? current.concat(fresh) : current.concat(fresh).sort((a, b) => a.seq - b.seq);
+}
+
 function useStream(sessionId, onError, onPulse) {
   const [session, setSession] = useState(null);
   const [events, setEvents] = useState([]);
+  /* Whether the log holds shown events older than the oldest one here. */
+  const [hasEarlier, setHasEarlier] = useState(false);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [pagedBack, setPagedBack] = useState(false);
+  const loading = useRef(false);
+  const openSession = useRef(sessionId);
+  openSession.current = sessionId;
   const [pending, setPending] = useState([]);
   const [questions, setQuestions] = useState([]);
   const [todo, setTodo] = useState(null);
@@ -231,7 +251,8 @@ function useStream(sessionId, onError, onPulse) {
         setSession(snapshot);
         const recent = snapshot.recent_events || [];
         seen.current = new Set(recent.map((e) => e.seq));
-        setEvents(recent);
+        setEvents(mergeBySeq([], recent));
+        setHasEarlier(Boolean(snapshot.has_before));
         const plans = recent.filter((e) => e.kind === "todo");
         if (plans.length) setTodo(plans[plans.length - 1].items);
 
@@ -244,7 +265,7 @@ function useStream(sessionId, onError, onPulse) {
           (event) => {
             if (seen.current.has(event.seq)) return;
             seen.current.add(event.seq);
-            setEvents((current) => current.concat([event]));
+            setEvents((current) => mergeBySeq(current, [event]));
 
             if (event.kind === "user" && event.source === "human") {
               // The real one arrived; drop the local echo it replaces.
@@ -312,9 +333,36 @@ function useStream(sessionId, onError, onPulse) {
     [sessionId, onError],
   );
 
+  /* Prepend the page before the oldest event here. `loading` is a ref so two
+     scroll events in one frame ask once; a page for a session the window has
+     since left is dropped. */
+  const loadEarlier = useCallback(async () => {
+    if (!sessionId || loading.current || !hasEarlier || !events.length) return;
+    loading.current = true;
+    setLoadingEarlier(true);
+    const asked = sessionId;
+    try {
+      const page = await api.history(asked, events[0].seq);
+      if (asked !== openSession.current) return;
+      page.events.forEach((e) => seen.current.add(e.seq));
+      setEvents((current) => mergeBySeq(current, page.events));
+      setHasEarlier(Boolean(page.has_before));
+      setPagedBack(true);
+    } catch (e) {
+      onError(e);
+    } finally {
+      loading.current = false;
+      setLoadingEarlier(false);
+    }
+  }, [sessionId, hasEarlier, events, onError]);
+
   return {
     session,
     events,
+    hasEarlier,
+    loadingEarlier,
+    loadEarlier,
+    pagedBack,
     pending,
     questions,
     todo,
