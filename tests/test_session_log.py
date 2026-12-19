@@ -162,6 +162,16 @@ async def test_has_before_is_false_when_only_hidden_rows_are_earlier():
     assert await slog.has_before(session_id, first_shown.seq + 1) is True
 
 
+async def test_events_before_keeps_a_user_row_with_no_source_key():
+    session_id = await _session()
+    legacy = await slog.append(session_id, UserEvent(text="old request"))
+    await pool.execute("UPDATE session_events SET payload = payload - 'source' WHERE seq = $1", legacy.seq)
+
+    page, _ = await slog.events_before(session_id, legacy.seq + 1, limit=10)
+
+    assert [e.seq for e in page] == [legacy.seq], "a user row without `source` is the human's"
+
+
 async def test_events_before_the_first_seq_is_empty():
     session_id = await _session()
     first = await slog.append(session_id, UserEvent(text="hello"))

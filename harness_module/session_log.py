@@ -196,12 +196,13 @@ async def recent_events(session_id: str, limit: int = 200) -> list[StoredEvent]:
 
 # What the transcript never draws, mirroring the `null` cases of `StreamEvent`
 # in frontend/components.jsx: `todo` and `budget` live in the context panel, and
-# a `source: system` user event is the harness talking to the model. A history
+# a `source: system` user event is the harness talking to the model (a user
+# row with no `source` key is the human's, hence IS DISTINCT FROM). A history
 # page skips them so it is full of rows the reader sees, and "earlier" means
 # something the reader would see.
 _SHOWN = """
     kind NOT IN ('todo', 'budget')
-    AND NOT (kind = 'user' AND payload ->> 'source' = 'system')
+    AND (kind <> 'user' OR payload ->> 'source' IS DISTINCT FROM 'system')
 """
 
 
