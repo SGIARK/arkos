@@ -38,9 +38,9 @@ from harness_module import approvals, hands, leases, lifecycle, memory, store, s
 from harness_module import session_log as slog
 from harness_module.stream import stream
 from tool_module import registry
-from tool_module.envelope import ResultEnvelope, ToolContext, ToolSpec, ToolUnavailable
+from tool_module.envelope import ResultEnvelope, ToolContext, ToolSpec, ToolUnavailable, fail
 from tool_module.sandbox import manager as sandbox_manager
-from tool_module.tools.control import PARK_KINDS
+from tool_module.tools.control import PARK_KINDS, ProposePlan
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +72,8 @@ class Session:
     created_at: datetime
     cursor_seq: int
     hops_used: int
+    # `autopilot` or `plan`: whether an attended turn proposes a plan before working.
+    work_mode: str = "autopilot"
 
 
 # Field names ARE the column names, so the SELECT cannot drift from the dataclass.
@@ -87,6 +89,34 @@ _teardown: dict[str, str] = {}
 
 # Background terminal retries, held so they are not garbage collected.
 _reapers: set[asyncio.Task[None]] = set()
+
+# The start reasons that mean the human asked for a plan: the autopilot button's
+# goal answer, and a reply typed on a plan card. They open the plan gate for one
+# turn even on autopilot.
+PLAN_REQUEST_REASONS: frozenset[str] = frozenset({"plan_requested", "plan_reply"})
+
+# Sessions whose next turn was started by one of those reasons. Set by `start`,
+# taken by `_drive`, so the flag lives exactly one turn.
+_plan_requests: set[str] = set()
+
+_PLAN_TOOL = ProposePlan.spec.name
+
+# What an unasked proposal on autopilot is told. The call fails rather than parks,
+# so the turn carries on attended, where every gated call still waits for a human.
+_AUTOPILOT_PLAN_REFUSAL = (
+    "This session is on autopilot, so there is no plan to wait on: carry on with the work "
+    "directly. A plan is proposed only when the human asks for one. Tools that need "
+    "approval still ask for it."
+)
+
+
+def plan_gate_open(session: Session, *, plan_requested: bool) -> bool:
+    """Whether `propose_plan` parks this turn for approval.
+
+    Closed only for an attended autopilot turn nobody asked a plan of. An
+    unattended run keeps it open: a plan beyond the approved one needs a human.
+    """
+    return session.mode == "unattended" or session.work_mode == "plan" or plan_requested
 
 
 async def load(session_id: str) -> Session | None:
@@ -107,6 +137,7 @@ async def load(session_id: str) -> Session | None:
         created_at=row["created_at"],
         cursor_seq=row["cursor_seq"],
         hops_used=row["hops_used"],
+        work_mode=row["work_mode"],
     )
 
 
@@ -272,6 +303,7 @@ def _assemble(
                 memory=memory,
                 reach=reach,
                 mounts=mounts,
+                work_mode="plan" if session.work_mode == "plan" else "autopilot",
             ),
         }
     ]
@@ -424,6 +456,8 @@ async def start(session_id: str, *, mode: lifecycle.Mode | None = None, reason: 
     if not await lifecycle.transition(session_id, session.status, "running", reason, mode=mode):
         return False
 
+    if reason in PLAN_REQUEST_REASONS:
+        _plan_requests.add(session_id)
     task = asyncio.create_task(_drive(session_id), name=f"turn:{session_id}")
     _running[session_id] = task
     task.add_done_callback(lambda t: _running.pop(session_id, None))
@@ -479,10 +513,12 @@ async def _drive(session_id: str) -> None:
     """Runs one turn to its end. Every exit path writes a terminal, including a failure during setup."""
     sink: _Sink | None = None
     try:
+        plan_requested = session_id in _plan_requests
+        _plan_requests.discard(session_id)
         session = await load(session_id)
         if session is None:
             return
-        sink = _Sink(session)
+        sink = _Sink(session, plan_gate=plan_gate_open(session, plan_requested=plan_requested))
 
         # The manifest comes BEFORE the fold: the system prompt names the services
         # this request carries, and it cannot do that until the request is decided.
@@ -849,8 +885,10 @@ class _Sink:
     non-readonly tool waits until its own `tool_call` event is committed before it runs.
     """
 
-    def __init__(self, session: Session):
+    def __init__(self, session: Session, *, plan_gate: bool = True):
         self.session = session
+        # False on an autopilot turn: `propose_plan` is refused rather than parked.
+        self.plan_gate = plan_gate
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         # The checklist as the model last wrote it; seeded from the log on resume.
         self._todo = TodoTracker()
@@ -1186,6 +1224,9 @@ class _Sink:
         readonly = {t.name: t.readonly for t in tools}
 
         async def guarded(name: str, args: dict[str, Any]) -> ResultEnvelope:
+            if name == _PLAN_TOOL and not self.plan_gate:
+                # A failed result is not a park, so the turn goes on.
+                return fail("upstream_error", _AUTOPILOT_PLAN_REFUSAL, retryable=False)
             # An unknown name counts as non-readonly.
             if not readonly.get(name, False):
                 await self.barrier()

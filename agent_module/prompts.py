@@ -11,6 +11,8 @@ from datetime import datetime
 from typing import Any, Literal, Protocol
 
 Mode = Literal["attended", "unattended"]
+# Whether a turn plans first; the person's choice, independent of `Mode`.
+WorkMode = Literal["autopilot", "plan"]
 
 
 def clock(when: datetime) -> str:
@@ -118,9 +120,8 @@ click or type into; use those numbers, and take a new snapshot when the page cha
 An unattended run starts from an APPROVED PLAN and no other way. `propose_plan` is
 how you offer one: goal, done_when, steps, the inputs you already have, and `missing`
 — every question the plan still needs answered.
-- Propose one WITHOUT BEING ASKED as soon as the conversation has specified real work
-  ("sell my keyboard, $40, photos attached"). Proposing is your judgement; starting is
-  never yours — the human approves, and their approval is what begins the run.
+- When to propose depends on the session's work mode, below. Starting is never yours:
+  the human approves, and their approval is what begins the run.
 - If you are asked to draft a plan, call the tool. ALWAYS. A thin transcript is not a
   reason to reply in prose instead: put what you cannot fill in `missing`, leave the
   other fields honest, and let the card be the form they answer.
@@ -169,6 +170,20 @@ on without — which of two phrasings, what to call a file — is just text in y
 A decision you must not act without is `ask`, and permission for something outward-facing
 is `request_approval`; both park the session and put the question in front of them where
 it can be answered. Prefer the tool whenever acting on a guess would be expensive to undo.
+"""
+
+_AUTOPILOT = """
+# Autopilot
+This session is on autopilot: work on what the human asks, directly. Do not propose a
+plan unless they ask for one; an unasked proposal is refused and the work goes on.
+Autopilot changes nothing about approval: a tool that needs it still waits for the human.
+"""
+
+_PLAN_MODE = """
+# Plan mode
+This session is in plan mode: the human wants to approve a plan before any work happens.
+When they ask for something, call propose_plan BEFORE acting on it. Read what you need to
+plan well, but change nothing until the plan is approved; approving it starts the run.
 """
 
 _UNATTENDED = """
@@ -253,6 +268,7 @@ def system_prompt(
     memory: str | None = None,
     reach: Sequence[Reach] = (),
     mounts: Sequence[Mount] = (),
+    work_mode: WorkMode = "autopilot",
 ) -> str:
     """Build the system message for one session.
 
@@ -264,8 +280,12 @@ def system_prompt(
             never the toggles themselves.
         mounts: the folders this session claimed, in claim order; fixed for the
             session's life, so unlike `reach` this is the same every hop.
+        work_mode: whether an attended turn plans first. An unattended run is
+            already working from an approved plan, so it gets neither section.
     """
     parts = [_SHARED, _UNATTENDED if mode == "unattended" else _ATTENDED]
+    if mode != "unattended":
+        parts.append(_PLAN_MODE if work_mode == "plan" else _AUTOPILOT)
     folders = mounted_folders(mounts)
     if folders:
         parts.append(folders)
@@ -312,9 +332,30 @@ def plan_handoff(plan: str | None = None) -> str:
         ask + " A run has already happened here, from the plan below. Propose a CONTINUATION, "
         "not a fresh start: read it against the transcript above, say what is verifiably "
         'done, and resume from there — "steps 1-3 verified done; resume at 4" — rather '
-        "than planning work they have already paid for again.\n\n"
-        "--- plan.md ---\n" + plan.strip() + "\n--- end plan.md ---"
+        "than planning work they have already paid for again.\n\n" + _plan_block(plan)
     )
+
+
+def plan_mode_request(plan: str | None = None) -> str:
+    """The `user{source: system}` event behind a message sent to a plan-mode session.
+
+    The same contract as `plan_handoff`, a call to propose_plan and nothing else,
+    because plan mode is the run button pressed on every message.
+    """
+    ask = (
+        "This session is in plan mode: the human's message directly above is work they want "
+        "planned before anything is done. Draft the plan and call propose_plan with it. Read "
+        "what you need, but act on nothing: whatever you cannot fill in goes in `missing` as a "
+        "question. Nothing starts until they approve it."
+    )
+    if not plan:
+        return ask
+    return ask + " A run already happened here, from the plan below; propose a CONTINUATION.\n\n" + _plan_block(plan)
+
+
+def _plan_block(plan: str) -> str:
+    """`plan.md` fenced, as both handoffs carry it."""
+    return "--- plan.md ---\n" + plan.strip() + "\n--- end plan.md ---"
 
 
 def plan_reply() -> str:

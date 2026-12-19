@@ -462,6 +462,43 @@ function Composer({ placeholder, onSend, chip = null, autoFocus = false }) {
   );
 }
 
+/* The session's work mode, as the server holds it. A write re-reads the snapshot,
+   so the toggle shows what was saved rather than what was clicked. */
+const WORK_MODES = [
+  ["autopilot", "works on each message directly. actions that need approval still ask."],
+  ["plan", "drafts a plan for each request and waits for your approval before doing it."],
+];
+
+function WorkModeToggle({ sessionId, workMode, onError, onChanged }) {
+  const [busy, setBusy] = useState(false);
+  const choose = (next) => {
+    if (busy || next === workMode) return;
+    setBusy(true);
+    api
+      .setWorkMode(sessionId, next)
+      .then(() => onChanged())
+      .catch(onError)
+      .finally(() => setBusy(false));
+  };
+  return (
+    <span className="mode-toggle" role="radiogroup" aria-label="work mode">
+      {WORK_MODES.map(([name, hint]) => (
+        <button
+          key={name}
+          role="radio"
+          aria-checked={workMode === name}
+          className={workMode === name ? "on" : ""}
+          disabled={busy}
+          title={hint}
+          onClick={() => choose(name)}
+        >
+          {name}
+        </button>
+      ))}
+    </span>
+  );
+}
+
 /* ONE SHELL, WITH OR WITHOUT A SESSION (12.2.6.5). `sessionId` may be null: a
    project whose first message will create the session renders this same page,
    not a stripped one, so the first send fills the layout in place instead of
@@ -658,6 +695,14 @@ function SessionDetail({ sessionId, project, onBack, onError, onPulse, onOpenFil
           </span>
         )}
         <span className="grow" />
+        {!pre && (
+          <WorkModeToggle
+            sessionId={sessionId}
+            workMode={session.work_mode || "autopilot"}
+            onError={onError}
+            onChanged={refreshSession}
+          />
+        )}
         <div className="lg-ctrls">
           {/* Three faces, never two at once: ▶ asks for a plan (a continuation
               on a cancelled run), ■ holds a running turn, ✕ spends the plan. */}
