@@ -8,7 +8,15 @@ import uuid
 import pytest
 import pytest_asyncio
 
-from agent_module.events import ContentEvent, DoneEvent, ToolCallEvent, ToolResultEvent, UserEvent
+from agent_module.events import (
+    BudgetEvent,
+    ContentEvent,
+    DoneEvent,
+    TodoEvent,
+    ToolCallEvent,
+    ToolResultEvent,
+    UserEvent,
+)
 from db import pool
 from harness_module import session_log as slog
 from tests.dbgate import require_db
@@ -101,6 +109,77 @@ async def test_get_events_reads_after_a_cursor_and_recent_reads_the_tail():
 
     assert [e.seq for e in after] == seqs[3:]
     assert [e.seq for e in tail] == seqs[-2:], "recent_events must return the tail in seq order"
+
+
+async def _long_transcript(session_id: str, turns: int) -> list[int]:
+    """Append `turns` request/reply pairs with hidden rows between, and return the shown seqs."""
+    shown: list[int] = []
+    for turn in range(turns):
+        shown.append((await slog.append(session_id, UserEvent(text=f"request {turn}"))).seq)
+        await slog.append(session_id, UserEvent(text="harness note", source="system"))
+        await slog.append(session_id, BudgetEvent(hops_used=turn, hops_max=turns))
+        await slog.append(session_id, TodoEvent(items=[]))
+        shown.append((await slog.append(session_id, ContentEvent(text=f"reply {turn}"))).seq)
+    return shown
+
+
+async def test_events_before_pages_back_to_the_oldest_without_gaps_or_repeats():
+    session_id = await _session()
+    shown = await _long_transcript(session_id, turns=7)
+    newest = (await slog.recent_events(session_id, limit=1))[0].seq
+
+    read: list[int] = []
+    cursor, earlier = newest + 1, True
+    while earlier:
+        page, earlier = await slog.events_before(session_id, cursor, limit=3)
+        assert page, "a page promised by has_before must not be empty"
+        assert len(page) <= 3
+        read = [e.seq for e in page] + read
+        cursor = page[0].seq
+
+    assert read == shown, "every shown event exactly once, in seq order, oldest included"
+
+
+async def test_events_before_skips_what_the_transcript_never_draws():
+    session_id = await _session()
+    await _long_transcript(session_id, turns=2)
+    newest = (await slog.recent_events(session_id, limit=1))[0].seq
+
+    page, earlier = await slog.events_before(session_id, newest + 1, limit=100)
+
+    assert [e.event.kind for e in page] == ["user", "content", "user", "content"]
+    assert all(getattr(e.event, "source", "human") == "human" for e in page)
+    assert earlier is False
+
+
+async def test_has_before_is_false_when_only_hidden_rows_are_earlier():
+    session_id = await _session()
+    await slog.append(session_id, TodoEvent(items=[]))
+    await slog.append(session_id, UserEvent(text="harness note", source="system"))
+    first_shown = await slog.append(session_id, UserEvent(text="hello"))
+
+    assert await slog.has_before(session_id, first_shown.seq) is False
+    assert await slog.has_before(session_id, first_shown.seq + 1) is True
+
+
+async def test_events_before_keeps_a_user_row_with_no_source_key():
+    session_id = await _session()
+    legacy = await slog.append(session_id, UserEvent(text="old request"))
+    await pool.execute("UPDATE session_events SET payload = payload - 'source' WHERE seq = $1", legacy.seq)
+
+    page, _ = await slog.events_before(session_id, legacy.seq + 1, limit=10)
+
+    assert [e.seq for e in page] == [legacy.seq], "a user row without `source` is the human's"
+
+
+async def test_events_before_the_first_seq_is_empty():
+    session_id = await _session()
+    first = await slog.append(session_id, UserEvent(text="hello"))
+
+    page, earlier = await slog.events_before(session_id, first.seq, limit=10)
+
+    assert page == []
+    assert earlier is False
 
 
 async def test_transcript_invariant():

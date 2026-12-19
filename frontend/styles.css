@@ -733,6 +733,11 @@ kbd {
 .lg-body { flex: 1; display: grid; grid-template-columns: 1fr 300px; grid-template-rows: 1fr; min-height: 0; overflow: hidden; }
 .stream-wrap { min-height: 0; min-width: 0; display: flex; flex-direction: column; border-right: 1px solid var(--line); }
 .stream { flex: 1; min-width: 0; overflow-y: auto; padding: 26px 40px 20px; display: flex; flex-direction: column; gap: 16px; }
+/* Scrolling back: the explicit ask at the top, and the way back to the latest,
+   held at the foot of the feed while the reader is scrolled up. */
+.stream { overflow-anchor: none; } /* the prepend anchor is ours (lookingglass.jsx), not the browser's too */
+.stream .load-earlier { align-self: center; font-size: 10.5px; color: var(--ink-mute); font-family: var(--mono); }
+.stream .jump-latest { position: sticky; bottom: 8px; align-self: center; z-index: 2; }
 
 /* THE PAGE NEVER SCROLLS SIDEWAYS (11.12). Said once, here, rather than patched
    onto each block as it is caught: the transcript carries text nobody chose —

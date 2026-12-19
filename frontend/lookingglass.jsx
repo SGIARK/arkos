@@ -462,6 +462,84 @@ function Composer({ placeholder, onSend, chip = null, autoFocus = false }) {
   );
 }
 
+/* How close to an edge counts as AT it: within AT_BOTTOM_PX of the bottom is
+   reading the latest, within NEAR_TOP_PX of the top asks for the page before. */
+const AT_BOTTOM_PX = 24;
+const NEAR_TOP_PX = 200;
+
+/* The scrollTop that keeps the same rows under the reader after a page is
+   prepended: everything moved down by exactly what was added above. */
+function anchoredScrollTop(scrollTop, heightBefore, heightAfter) {
+  return scrollTop + Math.max(0, heightAfter - heightBefore);
+}
+
+/* A page was prepended when the oldest seq on screen went DOWN; the first
+   snapshot (nothing before) is an opening, not a prepend. */
+function prepended(oldestBefore, oldestNow) {
+  return oldestBefore !== null && oldestNow !== null && oldestNow < oldestBefore;
+}
+
+/* The transcript's scrolling. Pinned (reading the latest) it follows every
+   update to the bottom; scrolled up it holds still, a page prepended above
+   keeps the reader's rows in place, and nearing the top asks for that page. */
+function useTranscriptScroll({ events, pending, hasEarlier, loadingEarlier, loadEarlier }) {
+  const streamRef = useRef(null);
+  const pinned = useRef(true);
+  const lastTop = useRef(0);
+  const lastHeight = useRef(0);
+  const oldestSeen = useRef(null);
+  const [awayFromLatest, setAwayFromLatest] = useState(false);
+  const oldest = events.length ? events[0].seq : null;
+
+  const askEarlier = () => {
+    if (!hasEarlier || loadingEarlier) return;
+    if (streamRef.current) lastHeight.current = streamRef.current.scrollHeight;
+    loadEarlier();
+  };
+
+  /* Only the reader moving UP lets go of the bottom: the scroll event of our
+     own pin can land after the next growth and read as "not at the bottom". */
+  const onScroll = () => {
+    const el = streamRef.current;
+    if (!el) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < AT_BOTTOM_PX) pinned.current = true;
+    else if (el.scrollTop < lastTop.current - 1) pinned.current = false;
+    lastTop.current = el.scrollTop;
+    lastHeight.current = el.scrollHeight;
+    setAwayFromLatest(!pinned.current);
+    if (el.scrollTop < NEAR_TOP_PX) askEarlier();
+  };
+
+  React.useLayoutEffect(() => {
+    const el = streamRef.current;
+    if (!el) return;
+    if (prepended(oldestSeen.current, oldest)) {
+      el.scrollTop = anchoredScrollTop(el.scrollTop, lastHeight.current, el.scrollHeight);
+    } else if (pinned.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+    oldestSeen.current = oldest;
+    lastTop.current = el.scrollTop;
+    lastHeight.current = el.scrollHeight;
+    // A transcript too short to scroll has no top to reach, so it pages itself.
+    if (hasEarlier && !loadingEarlier && el.scrollHeight <= el.clientHeight) askEarlier();
+  });
+
+  /* Sending is a return to the latest, wherever the reader was. */
+  useEffect(() => {
+    if (pending.length) pinned.current = true;
+  }, [pending.length]);
+
+  const toLatest = () => {
+    const el = streamRef.current;
+    pinned.current = true;
+    setAwayFromLatest(false);
+    if (el) el.scrollTop = el.scrollHeight;
+  };
+
+  return { streamRef, onScroll, askEarlier, toLatest, awayFromLatest };
+}
+
 /* ONE SHELL, WITH OR WITHOUT A SESSION (12.2.6.5). `sessionId` may be null: a
    project whose first message will create the session renders this same page,
    not a stripped one, so the first send fills the layout in place instead of
@@ -474,6 +552,10 @@ function SessionDetail({ sessionId, project, onBack, onError, onPulse, onOpenFil
   const {
     session: liveSession,
     events,
+    hasEarlier,
+    loadingEarlier,
+    loadEarlier,
+    pagedBack,
     pending,
     questions,
     todo,
@@ -481,6 +563,7 @@ function SessionDetail({ sessionId, project, onBack, onError, onPulse, onOpenFil
     refreshQuestions,
     refreshSession,
   } = stream;
+  const scroll = useTranscriptScroll({ events, pending, hasEarlier, loadingEarlier, loadEarlier });
   /* The pre-session snapshot: everything project-scoped is real, everything
      session-scoped is the empty state it would show anyway. Shadowing `session`
      means the whole render below is untouched — one layout, not two. */
@@ -506,7 +589,6 @@ function SessionDetail({ sessionId, project, onBack, onError, onPulse, onOpenFil
   const [tab, setTab] = useState(() => localStorage.getItem("arkos-canvas") || "files");
   const [headRename, setHeadRename] = useState(false);
   const [headText, setHeadText] = useState("");
-  const tail = useRef(null);
 
   /* `drafting` is the one fact the server has no row for: a plan turn is in
      flight. The open plan itself is not held here — it is `questions`. */
@@ -550,9 +632,6 @@ function SessionDetail({ sessionId, project, onBack, onError, onPulse, onOpenFil
     // A turn can end without proposing at all, so leaving `running` ends drafting.
     if (session && session.status !== "running") setDrafting(false);
   }, [session && session.status]);
-  useEffect(() => {
-    if (tail.current) tail.current.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [events.length, pending.length]);
 
   if (!session) return <div className="lg-view"><div className="projects-grid"><Empty>opening…</Empty></div></div>;
 
@@ -740,7 +819,16 @@ function SessionDetail({ sessionId, project, onBack, onError, onPulse, onOpenFil
 
       <div className="lg-body">
         <div className="stream-wrap">
-          <div className="stream">
+          <div className="stream" ref={scroll.streamRef} onScroll={scroll.onScroll}>
+            {/* Stays once a page has loaded, so the row it occupies never
+                vanishes under the reader in the commit that prepends. */}
+            {hasEarlier ? (
+              <button className="link load-earlier" disabled={loadingEarlier} onClick={scroll.askEarlier}>
+                {loadingEarlier ? "loading earlier…" : "load earlier"}
+              </button>
+            ) : (
+              pagedBack && <div className="load-earlier">start of this conversation</div>
+            )}
             {grouped(events).map((event) => (
               <StreamEvent key={event.seq} event={event} />
             ))}
@@ -808,7 +896,11 @@ function SessionDetail({ sessionId, project, onBack, onError, onPulse, onOpenFil
             {/* Nothing plan-shaped below the feed: the header owns a held run's
                 actions, the panel owns the steps, `plan.md` owns the rest. */}
 
-            <div ref={tail} />
+            {scroll.awayFromLatest && (
+              <button className="btn jump-latest" onClick={scroll.toLatest}>
+                ↓ latest
+              </button>
+            )}
           </div>
 
           <Composer

@@ -389,6 +389,11 @@ const api = {
     const body = await request("GET", `/sessions/${sessionId}`);
     return { ...body, recent_events: (body.recent_events || []).map(asEvent) };
   },
+  /* Scrolling back: the page of the transcript just before `beforeSeq`. */
+  async history(sessionId, beforeSeq) {
+    const body = await request("GET", `/sessions/${sessionId}/history?before=${beforeSeq}`);
+    return { ...body, events: (body.events || []).map(asEvent) };
+  },
   /* The whole store: one flat namespace per user, folder-first paths. */
   storeFiles: () => request("GET", "/files"),
   /* The store's folders with their file counts, derived from the paths rather
