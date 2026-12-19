@@ -647,7 +647,7 @@ async def list_sessions(status: str | None = None, user_id: str = CurrentUser) -
 
     rows = await pool.fetch(
         """
-        SELECT s.id, s.title, s.status, s.mode, s.terminal_reason, s.hops_used,
+        SELECT s.id, s.title, s.status, s.mode, s.work_mode, s.terminal_reason, s.hops_used,
                s.project_id, p.title AS project_title,
                COALESCE(max(e.ts), s.created_at) AS last_event_at
           FROM sessions s
@@ -827,7 +827,7 @@ async def list_project_sessions(project_id: str, user_id: str = CurrentUser) -> 
     await _owned_project(project_id, user_id)
     rows = await pool.fetch(
         """
-        SELECT s.id, s.title, s.status, s.mode, s.terminal_reason, s.hops_used,
+        SELECT s.id, s.title, s.status, s.mode, s.work_mode, s.terminal_reason, s.hops_used,
                s.created_at, s.ended_at,
                COALESCE(max(e.ts), s.created_at) AS last_event_at,
                count(a.id) FILTER (WHERE a.answered_at IS NULL) AS open_questions
@@ -1258,8 +1258,53 @@ async def post_message(
         stream.publish_all(session_id, await slog.close_dangling(session_id))
 
     await _append(session_id, UserEvent(text=text, source="human"))
+    if _plans_first(row) and not runner.is_running(session_id):
+        # Plan mode: the message is work to plan, so the turn it starts is a plan request.
+        await _append(
+            session_id, UserEvent(text=prompts.plan_mode_request(await runner.read_plan(session_id)), source="system")
+        )
+        started = await runner.start(session_id, reason="plan_requested")
+        return {"accepted": True, "started": started}
     started = await runner.start(session_id)
     return {"accepted": True, "started": started}
+
+
+def _plans_first(row: Any) -> bool:
+    """Whether a message to this session asks for a plan before any work.
+
+    An unattended run is already working from an approved plan; a message to it
+    steers that run rather than asking for another.
+    """
+    return bool(row["work_mode"] == "plan" and row["mode"] != "unattended")
+
+
+# The values `sessions.work_mode` accepts, mirroring migration 0025's CHECK.
+WORK_MODES: tuple[str, ...] = ("autopilot", "plan")
+
+
+@app.get("/sessions/{session_id}/work_mode")
+async def get_work_mode(session_id: str, user_id: str = CurrentUser) -> dict[str, Any]:
+    """Whether this session works directly (`autopilot`) or plans first (`plan`)."""
+    row = await _owned_session(session_id, user_id)
+    return {"session_id": session_id, "work_mode": row["work_mode"]}
+
+
+@app.put("/sessions/{session_id}/work_mode")
+async def set_work_mode(session_id: str, body: dict[str, Any] = JsonBody, user_id: str = CurrentUser) -> dict[str, Any]:
+    """Choose `autopilot` or `plan`, in any status; a live turn keeps the mode it started with.
+
+    Plan mode needs somewhere to save the plan, so a session given no folder is
+    refused it here rather than at the approve press. Neither mode changes how a
+    gated tool call is answered.
+    """
+    work_mode = body.get("work_mode")
+    if work_mode not in WORK_MODES:
+        raise ApiError(400, "invalid_request", '`work_mode` is "autopilot" or "plan".')
+    await _owned_session(session_id, user_id)
+    if work_mode == "plan" and await runner.plan_folder(session_id) is None:
+        raise ApiError(409, "no_folder", "Plan mode saves its plan in a folder, and this session was given none.")
+    await pool.execute("UPDATE sessions SET work_mode = $2 WHERE id = $1", _uuid(session_id, "session"), work_mode)
+    return {"session_id": session_id, "work_mode": work_mode}
 
 
 @app.post("/approvals/{approval_id}/respond", status_code=202)
@@ -1999,6 +2044,8 @@ def _session_core(row: Any) -> dict[str, Any]:
         "status": row["status"],
         # The UI reads mode to decide whether to offer the approve control.
         "mode": row["mode"],
+        # The person's choice of whether a turn plans first; never moved by a run.
+        "work_mode": row["work_mode"],
         "terminal_reason": row["terminal_reason"],
         "hops_used": row["hops_used"],
         "hops_max": _budgets_for(row["mode"]),
@@ -2023,7 +2070,7 @@ async def _owned_session(session_id: str, user_id: str) -> Any:
     """Load a session the caller owns. Another user's session reads as `not_found`."""
     row = await pool.fetchrow(
         """
-        SELECT id, user_id, project_id, title, status, mode, terminal_reason, hops_used
+        SELECT id, user_id, project_id, title, status, mode, work_mode, terminal_reason, hops_used
           FROM sessions WHERE id = $1 AND user_id = $2
         """,
         _uuid(session_id, "session"),

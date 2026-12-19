@@ -91,3 +91,21 @@ def test_the_nudge_lives_here_and_the_loop_uses_it():
     assert prompts.finish_nudge("finish_task", 1).startswith("You have 1 hop left")
     assert "2 hops left" in prompts.finish_nudge("finish_task", 2)
     assert lp.prompts is prompts
+
+
+def test_system_prompt_names_the_work_mode_for_an_attended_turn():
+    when = {"date": "2026-12-19", "now": "2026-12-19 12:00 UTC"}
+
+    autopilot = prompts.system_prompt("attended", **when)
+    plan = prompts.system_prompt("attended", work_mode="plan", **when)
+    unattended = prompts.system_prompt("unattended", work_mode="plan", **when)
+
+    assert "# Autopilot" in autopilot and "# Plan mode" not in autopilot
+    assert "# Plan mode" in plan and "# Autopilot" not in plan
+    assert "# Plan mode" not in unattended and "# Autopilot" not in unattended
+    assert "still waits for the human" in autopilot
+
+
+def test_plan_mode_request_carries_the_plan_for_a_continuation():
+    assert "propose_plan" in prompts.plan_mode_request()
+    assert "--- plan.md ---\n# file receipts\n--- end plan.md ---" in prompts.plan_mode_request("# file receipts\n")

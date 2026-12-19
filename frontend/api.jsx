@@ -479,6 +479,10 @@ const api = {
   send: (sessionId, text) => request("POST", `/sessions/${sessionId}/messages`, { text }),
   answer: (approvalId, answer) => request("POST", `/approvals/${approvalId}/respond`, { answer }),
   approve: (sessionId) => request("POST", `/sessions/${sessionId}/approve`),
+  /* Autopilot works on each message; plan drafts a plan first and waits for its
+     approval. Neither one answers a gated tool call: those always ask. */
+  setWorkMode: (sessionId, workMode) =>
+    request("PUT", `/sessions/${sessionId}/work_mode`, { work_mode: workMode }),
   /* Same teardown, different landing: stop leaves the session idle with its mode
      kept, so the plan still stands; cancel is terminal and spends it. */
   stop: (sessionId) => request("POST", `/sessions/${sessionId}/stop`),

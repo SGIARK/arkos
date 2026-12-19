@@ -15,6 +15,7 @@ from typing import Any
 
 from agent_module import prompts
 from agent_module.events import (
+    TODO_TOOL,
     BudgetEvent,
     ContentEvent,
     DoneEvent,
@@ -38,9 +39,9 @@ from harness_module import approvals, hands, leases, lifecycle, memory, store, s
 from harness_module import session_log as slog
 from harness_module.stream import stream
 from tool_module import registry
-from tool_module.envelope import ResultEnvelope, ToolContext, ToolSpec, ToolUnavailable
+from tool_module.envelope import ResultEnvelope, ToolContext, ToolSpec, ToolUnavailable, fail, ok
 from tool_module.sandbox import manager as sandbox_manager
-from tool_module.tools.control import PARK_KINDS
+from tool_module.tools.control import PARK_KINDS, FinishTask, ProposePlan
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,10 @@ class Session:
     created_at: datetime
     cursor_seq: int
     hops_used: int
+    # `autopilot` or `plan`: whether an attended turn proposes a plan before working.
+    work_mode: str = "autopilot"
+    # The human asked for a plan and none has been proposed since (migration 0025).
+    plan_requested: bool = False
 
 
 # Field names ARE the column names, so the SELECT cannot drift from the dataclass.
@@ -87,6 +92,55 @@ _teardown: dict[str, str] = {}
 
 # Background terminal retries, held so they are not garbage collected.
 _reapers: set[asyncio.Task[None]] = set()
+
+# The start reasons that mean the human asked for a plan: the autopilot button's
+# goal answer, a reply typed on a plan card, and a plan-mode message. `start`
+# records the ask on the session row (`sessions.plan_requested`), so it outlives
+# the turn: a stop and resume, an `ask` answered first, a reopen or a restart
+# all come back to a gate that still waits. Only a proposed plan clears it.
+PLAN_REQUEST_REASONS: frozenset[str] = frozenset({"plan_requested", "plan_reply"})
+
+_PLAN_TOOL = ProposePlan.spec.name
+
+# The tools that steer a turn rather than act on anything. Plan mode lets them
+# run before a plan is approved, since asking, planning and finishing are how a
+# plan gets written at all.
+_CONTROL_TOOLS: frozenset[str] = frozenset({*PARK_KINDS, FinishTask.spec.name, TODO_TOOL})
+
+# What an unasked proposal on autopilot returns. As in Buddy's auto mode the plan
+# is SHOWN and not waited on: no approvals row, no park, and the turn goes on to
+# the work, where every gated call still waits for a human.
+_AUTOPILOT_PLAN_SHOWN = (
+    "Shown to the human as your plan. This session is on autopilot and nobody asked for a plan, "
+    "so nothing waits on it: carry on with the work. Tools that need approval still ask for it."
+)
+
+# What plan mode tells a call that would act before a plan is approved.
+_PLAN_MODE_HOLD = (
+    "This session is in plan mode and no plan has been approved yet, so {name} did not run. "
+    "Read what you need, then call propose_plan; the work starts when the human approves it."
+)
+
+
+def plan_gate_open(session: Session) -> bool:
+    """Whether `propose_plan` parks this turn for approval.
+
+    Read off the stored session, never off how this turn was started, so a
+    resumed or reopened turn gets the gate its session asked for. Closed only for
+    an attended autopilot session nobody asked a plan of. An unattended run keeps
+    it open: a plan beyond the approved one needs a human.
+    """
+    return session.mode == "unattended" or session.work_mode == "plan" or session.plan_requested
+
+
+def plan_hold(session: Session) -> bool:
+    """Whether calls that act are held back until a plan is approved.
+
+    Plan mode, attended: approving the plan is what flips a session unattended,
+    so an attended plan-mode turn has, by construction, no approved plan for the
+    work in front of it.
+    """
+    return session.work_mode == "plan" and session.mode != "unattended"
 
 
 async def load(session_id: str) -> Session | None:
@@ -107,6 +161,8 @@ async def load(session_id: str) -> Session | None:
         created_at=row["created_at"],
         cursor_seq=row["cursor_seq"],
         hops_used=row["hops_used"],
+        work_mode=row["work_mode"],
+        plan_requested=row["plan_requested"],
     )
 
 
@@ -272,6 +328,7 @@ def _assemble(
                 memory=memory,
                 reach=reach,
                 mounts=mounts,
+                work_mode="plan" if session.work_mode == "plan" else "autopilot",
             ),
         }
     ]
@@ -424,6 +481,9 @@ async def start(session_id: str, *, mode: lifecycle.Mode | None = None, reason: 
     if not await lifecycle.transition(session_id, session.status, "running", reason, mode=mode):
         return False
 
+    if reason in PLAN_REQUEST_REASONS:
+        # Stored before the turn is created, so `_drive`'s load reads it.
+        await pool.execute("UPDATE sessions SET plan_requested = true WHERE id = $1", _uuid(session_id))
     task = asyncio.create_task(_drive(session_id), name=f"turn:{session_id}")
     _running[session_id] = task
     task.add_done_callback(lambda t: _running.pop(session_id, None))
@@ -482,7 +542,7 @@ async def _drive(session_id: str) -> None:
         session = await load(session_id)
         if session is None:
             return
-        sink = _Sink(session)
+        sink = _Sink(session, plan_gate=plan_gate_open(session), plan_hold=plan_hold(session))
 
         # The manifest comes BEFORE the fold: the system prompt names the services
         # this request carries, and it cannot do that until the request is decided.
@@ -849,8 +909,16 @@ class _Sink:
     non-readonly tool waits until its own `tool_call` event is committed before it runs.
     """
 
-    def __init__(self, session: Session):
+    # Class defaults, so a sink built without `__init__` gates as before plan mode.
+    plan_gate: bool = True
+    plan_hold: bool = False
+
+    def __init__(self, session: Session, *, plan_gate: bool = True, plan_hold: bool = False):
         self.session = session
+        # False on an unasked autopilot turn: `propose_plan` is shown, not parked on.
+        self.plan_gate = plan_gate
+        # True on an attended plan-mode turn: nothing acts until a plan is approved.
+        self.plan_hold = plan_hold
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         # The checklist as the model last wrote it; seeded from the log on resume.
         self._todo = TodoTracker()
@@ -915,7 +983,12 @@ class _Sink:
         if self._grant_once:
             self._grant_once = False
             return True
-        if self.session.mode == "attended" and bool(_cfg("approvals.attended_auto_approve", False)):
+        if (
+            self.session.mode == "attended"
+            and not self.plan_hold
+            and bool(_cfg("approvals.attended_auto_approve", False))
+        ):
+            # Never under the plan hold: there a gated call reaches a human or nothing.
             return True
         if self.session.mode == "unattended" and not _destructive(name):
             # Answered through the gate rather than around it, so the transcript and the
@@ -1158,9 +1231,9 @@ class _Sink:
             self._todo.saw_call(event.id, name, args)
             if self._todo.saw_result(event.id, bool(event.ok)):
                 self._queue.put_nowait(TodoEvent(items=self._todo.items))
-            if event.ok and name in PARK_KINDS:
+            if event.ok and name in PARK_KINDS and (name != _PLAN_TOOL or self.plan_gate):
                 # A park tool's own result: the call is closed, and THIS is the
-                # moment the session parks.
+                # moment the session parks. An unasked autopilot plan is shown only.
                 self._park = (event.id, name, args)
         self._queue.put_nowait(event)
 
@@ -1184,8 +1257,25 @@ class _Sink:
     def write_ahead(self, dispatch: Dispatch, tools: Sequence[ToolSpec]) -> Dispatch:
         """Wraps dispatch so a non-readonly tool waits for its `tool_call` to be committed."""
         readonly = {t.name: t.readonly for t in tools}
+        gated = {t.name: t.requires_approval for t in tools}
 
         async def guarded(name: str, args: dict[str, Any]) -> ResultEnvelope:
+            if name == _PLAN_TOOL and not self.plan_gate:
+                # Checked like any call, then shown and not parked on (see `emit`).
+                checked = await dispatch(name, args)
+                return ok(_AUTOPILOT_PLAN_SHOWN) if checked.ok else checked
+            if (
+                self.plan_hold
+                and not self._grant_once
+                and not readonly.get(name, False)
+                and not gated.get(name, False)
+                and name not in _CONTROL_TOOLS
+            ):
+                # Plan mode before an approved plan: a call that would act with no
+                # human in the loop does not run. A gated call goes on to its own
+                # gate and parks, and a call the human approved by its exact args
+                # (`_grant_once`) is their consent to that call.
+                return fail("upstream_error", _PLAN_MODE_HOLD.format(name=name), retryable=False)
             # An unknown name counts as non-readonly.
             if not readonly.get(name, False):
                 await self.barrier()
@@ -1374,6 +1464,8 @@ class _Sink:
             # Each proposal is a version and only the newest is live; superseded before the
             # insert, so the two are never open at once.
             superseded = await approvals.supersede_plans(self.session.id)
+            # The ask is answered by this proposal: the next request asks again.
+            await pool.execute("UPDATE sessions SET plan_requested = false WHERE id = $1", _uuid(self.session.id))
             if superseded:
                 logger.info("session %s: plan superseded by a newer proposal", self.session.id)
             approval = await approvals.create(

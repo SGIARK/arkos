@@ -1335,6 +1335,19 @@ kbd {
   text-transform: uppercase; color: var(--ink-soft); border: 1px solid var(--line);
   background: var(--surface); padding: 4px 10px; border-radius: 100px;
 }
+/* Autopilot or plan: two faces of one pill, the chosen one filled. */
+.mode-toggle {
+  display: inline-flex; border: 1px solid var(--line); border-radius: 100px;
+  background: var(--surface); padding: 2px; margin-right: 6px;
+}
+.mode-toggle button {
+  font-family: var(--mono); font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase;
+  border: none; background: none; color: var(--ink-mute); padding: 3px 10px; border-radius: 100px;
+  cursor: pointer; transition: all .18s var(--ease);
+}
+.mode-toggle button:hover:not(:disabled) { color: var(--ink); }
+.mode-toggle button.on { background: var(--ink); color: var(--surface); }
+.mode-toggle button:disabled { cursor: default; }
 .plan-chip .dir { text-transform: none; letter-spacing: 0; color: var(--ink-mute); }
 
 /* Before a session exists the toggles have nothing to read, but the chip still
