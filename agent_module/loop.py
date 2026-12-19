@@ -259,6 +259,11 @@ async def run_turn(
         if steer is not None:
             for said in await steer():
                 messages.append({"role": "user", "content": said})
+                # The human said something new, so the evidence starts again: a
+                # check they just asked for ("look again") is not a repeat. The
+                # hop ceiling and wall clock still bound the run.
+                state.signatures.clear()
+                state.repeat_streak = 0
 
         if mode == "unattended":
             # Replaced in place, never appended: one copy of the list, carried where

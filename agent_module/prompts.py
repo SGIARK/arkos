@@ -360,7 +360,8 @@ def repeat_nudge() -> str:
     return (
         "That hop repeated calls you already made, with the same arguments, and got the same "
         "results, so nothing moved. Do something different, or stop and say what is blocking "
-        "you. Repeating them again ends the run as stuck."
+        "you. If you are waiting on something outside, wait inside one call until it changes, "
+        "or finish and say what you are waiting for. Repeating them again ends the run as stuck."
     )
 
 

@@ -80,7 +80,7 @@ def _dispatch(result=None, *, record=None):
     return dispatch
 
 
-async def _run(model_fixture, *, mode="attended", messages=None, dispatch=None, budgets=None, tools=TOOLS):
+async def _run(model_fixture, *, mode="attended", messages=None, dispatch=None, budgets=None, tools=TOOLS, steer=None):
     msgs = messages if messages is not None else [{"role": "user", "content": "go"}]
     return [
         e
@@ -90,6 +90,7 @@ async def _run(model_fixture, *, mode="attended", messages=None, dispatch=None, 
             budgets or _budgets(),
             mode,
             dispatch=dispatch or _dispatch(),
+            steer=steer,
         )
     ], msgs
 
@@ -292,6 +293,74 @@ async def test_run_turn_a_new_call_after_the_nudge_clears_the_streak(model):
 
     assert events[-1].reason == "turn_end"
     assert len(_injected(events)) == 2
+
+
+# A shell command acts, so it is not readonly: the tool a poll usually rides.
+POLL_TOOLS = [*TOOLS, lp.ToolSpec(name="run_command")]
+
+
+@pytest.mark.asyncio
+async def test_run_turn_back_to_back_identical_polls_are_stuck_by_design(model):
+    """The documented bound: a poll answering the same thing twice in a row ends the run.
+
+    Buddy only notes this (it has no stop of its own); arkos must stop a repeat by
+    hop 102, so waiting on something outside belongs in ONE call that waits, or in
+    a finish that a person resumes, not in the same check made again and again.
+    """
+    model.arm(*[_call("run_command", '{"cmd": "ci status"}', id=f"p{i}") for i in range(6)])
+
+    async def pending(name, args):
+        return lp.ResultEnvelope(ok=True, content="in_progress")
+
+    events, _ = await _run(model, mode="unattended", dispatch=pending, tools=POLL_TOOLS)
+
+    assert events[-1].reason == "stuck"
+    assert model.hops == 3
+    assert "waiting on something" in _injected(events)[0].text
+
+
+@pytest.mark.asyncio
+async def test_run_turn_polling_between_real_work_is_never_stuck(model):
+    """The same check between hops that learn something resets the streak each time."""
+    hops = []
+    for i in range(8):
+        hops += [
+            _call("run_command", '{"cmd": "ci status"}', id=f"p{i}"),
+            _call("grep", json.dumps({"q": i}), id=f"g{i}"),
+        ]
+    model.arm(*hops, _text("ci still running; here is what I found meanwhile"))
+
+    async def dispatch(name, args):
+        return lp.ResultEnvelope(ok=True, content="in_progress" if name == "run_command" else f"found {args}")
+
+    events, _ = await _run(model, dispatch=dispatch, tools=POLL_TOOLS)
+
+    assert events[-1].reason == "turn_end"
+    assert model.hops == 17
+
+
+@pytest.mark.asyncio
+async def test_run_turn_a_check_the_human_asked_for_is_not_a_repeat(model):
+    """After the nudge, the human says "check again": the same poll answers THEM, not the loop."""
+    poll = '{"cmd": "ci status"}'
+    model.arm(
+        _call("run_command", poll, id="p0"),
+        _call("run_command", poll, id="p1"),  # strike 1: nudged
+        _call("run_command", poll, id="p2"),  # asked for: would be strike 2 without the reset
+        _text("still in progress"),
+    )
+    said = iter([[], [], ["check again"], []])
+
+    async def steer():
+        return next(said, [])
+
+    async def pending(name, args):
+        return lp.ResultEnvelope(ok=True, content="in_progress")
+
+    events, msgs = await _run(model, dispatch=pending, steer=steer, tools=POLL_TOOLS)
+
+    assert events[-1].reason == "turn_end"
+    assert {"role": "user", "content": "check again"} in msgs
 
 
 @pytest.mark.asyncio

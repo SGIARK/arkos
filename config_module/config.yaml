@@ -229,6 +229,10 @@ budgets:
   # this turn, same tool, same arguments, same result, before the run ends as
   # stuck. The first draws a nudge, the second ends it. `todo_write` is neither
   # progress nor a repeat, and a bare-text hop leaves this streak where it was.
+  # A message from the human mid-run starts the evidence again. A poll that
+  # answers the same thing twice in a row IS a repeat: waiting belongs in one
+  # call that waits, or in a finish a person resumes. Runs are never unlimited:
+  # hop_ceiling and wall_clock_s still end them.
   stuck_streak: 2
 
 tools:
