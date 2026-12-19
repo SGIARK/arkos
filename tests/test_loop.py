@@ -153,7 +153,7 @@ async def test_unattended_bare_text_is_answered_then_ends_as_stalled(model):
     """First bare hop draws a continuation, second the finish nudge, third ends the run."""
     model.arm(*[_text("still talking")] * 4)
 
-    events, _ = await _run(model, mode="unattended", budgets=_budgets(max_hops=10))
+    events, _ = await _run(model, mode="unattended", budgets=_budgets())
 
     injected = [e for e in events if isinstance(e, ev.UserEvent)]
     assert len(injected) == 2
@@ -167,7 +167,7 @@ async def test_unattended_bare_text_is_answered_then_ends_as_stalled(model):
 async def test_a_tool_calling_hop_clears_the_bare_streak(model):
     model.arm(_text("thinking out loud"), _call("grep"), _text("still going"), _call(lp.FINISH_TOOL))
 
-    events, _ = await _run(model, mode="unattended", budgets=_budgets(max_hops=10))
+    events, _ = await _run(model, mode="unattended", budgets=_budgets())
 
     # Non-consecutive bare hops both draw the continuation; no escalation.
     injected = [e for e in events if isinstance(e, ev.UserEvent)]
@@ -176,47 +176,159 @@ async def test_a_tool_calling_hop_clears_the_bare_streak(model):
 
 
 @pytest.mark.asyncio
-async def test_the_streak_nudge_does_not_consume_the_near_cap_nudge(model):
-    """Two schedules, two latches: only the near-cap nudge may spend its own."""
-    model.arm(
-        _text("thinking"),  # hop 1: streak 1 -> continuation
-        _text("still thinking"),  # hop 2: streak 2 -> finish nudge (streak's own)
-        _call("grep"),  # hop 3: streak cleared
-        _call("grep"),  # hop 4
-        _text("hmm"),  # hop 5 == max_hops - 1: the near-cap nudge is still owed
-        _call("grep"),  # hop 6
-    )
+async def test_run_turn_progress_still_meets_the_hop_ceiling(model):
+    """The safety ceiling is a failure, never a completion, however well the run was going."""
+    model.arm(*[_call("grep", json.dumps({"q": i}), id=f"g{i}") for i in range(10)])
 
-    events, _ = await _run(model, mode="unattended", budgets=_budgets(max_hops=6))
-
-    injected = [e for e in events if isinstance(e, ev.UserEvent)]
-    assert len(injected) == 3
-    assert "not an exit" in injected[0].text, "first bare hop: carry on"
-    assert lp.FINISH_TOOL in injected[1].text, "second in a row: finish"
-    assert lp.FINISH_TOOL in injected[2].text, "near the cap: finish, and the streak did not spend it"
-    assert events[-1].reason == "max_hops"
-
-
-@pytest.mark.asyncio
-async def test_unattended_gets_one_nudge_near_the_cap(model):
-    # The streak never reaches two, so the only injection is the near-cap nudge.
-    model.arm(_call("grep"), _text("still talking"), _call("grep"))
-
-    events, _ = await _run(model, mode="unattended", budgets=_budgets(max_hops=3))
-
-    nudges = [e for e in events if isinstance(e, ev.UserEvent)]
-    assert len(nudges) == 1 and lp.FINISH_TOOL in nudges[0].text
-    assert events[-1].reason == "max_hops"
-
-
-@pytest.mark.asyncio
-async def test_budget_exhaustion_is_never_completed(model):
-    model.arm(*[_call("grep") for _ in range(10)])
-
-    events, _ = await _run(model, mode="unattended", budgets=_budgets(max_hops=3))
+    events, _ = await _run(model, mode="unattended", dispatch=_echo, budgets=_budgets(hop_ceiling=3))
 
     assert events[-1].reason == "max_hops"
     assert [e.hops_used for e in events if isinstance(e, ev.BudgetEvent)] == [1, 2, 3]
+
+
+# --- stuck detection: recent repetition, not a total count ------------------
+
+OLD_TASK_CAP = 100
+
+
+async def _echo(name, args):
+    """A dispatch whose result names its arguments, so distinct calls say distinct things."""
+    return lp.ResultEnvelope(ok=True, content=f"{name} found {json.dumps(args, sort_keys=True)}")
+
+
+def _distinct_greps(count):
+    return [_call("grep", json.dumps({"q": i}), id=f"g{i}") for i in range(count)]
+
+
+def _injected(events):
+    return [e for e in events if isinstance(e, ev.UserEvent)]
+
+
+@pytest.mark.asyncio
+async def test_run_turn_progressing_run_continues_past_the_old_cap(model):
+    model.arm(*_distinct_greps(OLD_TASK_CAP + 20), _call(lp.FINISH_TOOL, '{"summary": "done"}', id="f"))
+
+    events, _ = await _run(model, mode="unattended", dispatch=_echo)
+
+    assert events[-1].reason == "completed"
+    assert model.hops == OLD_TASK_CAP + 21
+    assert not _injected(events), "a run making progress is never nudged"
+
+
+@pytest.mark.asyncio
+async def test_run_turn_attended_progressing_run_continues_past_the_old_cap(model):
+    model.arm(*_distinct_greps(OLD_TASK_CAP + 20), _text("here is what I found"))
+
+    events, _ = await _run(model, mode="attended", dispatch=_echo)
+
+    assert events[-1].reason == "turn_end"
+    assert model.hops == OLD_TASK_CAP + 21
+
+
+@pytest.mark.asyncio
+async def test_run_turn_repeating_after_long_progress_stops_by_hop_102(model):
+    """A hundred good hops buy no slack: detection reads the recent hops only."""
+    last = json.dumps({"q": OLD_TASK_CAP - 1})
+    repeats = [_call("grep", last, id=f"r{i}") for i in range(20)]
+    model.arm(*_distinct_greps(OLD_TASK_CAP), *repeats)
+
+    events, _ = await _run(model, mode="unattended", dispatch=_echo)
+
+    assert events[-1].reason == "stuck"
+    assert max(e.hops_used for e in events if isinstance(e, ev.BudgetEvent)) == OLD_TASK_CAP + 2
+    nudges = _injected(events)
+    assert len(nudges) == 1 and "stuck" in nudges[0].text, "told once, at hop 101, before it ended"
+
+
+@pytest.mark.asyncio
+async def test_run_turn_repeating_from_the_start_stops_quickly(model):
+    model.arm(*[_call("grep", '{"q": "x"}', id=f"r{i}") for i in range(20)])
+
+    events, _ = await _run(model, mode="attended")
+
+    assert events[-1].reason == "stuck"
+    assert model.hops == 3, "the first call is new, the next two are repeats"
+    assert any(isinstance(e, ev.StatusEvent) and "stuck" in e.label for e in events)
+
+
+@pytest.mark.asyncio
+async def test_run_turn_alternating_repeats_are_still_stuck(model):
+    """A, B, A, B: every hop after the second only says what was said before."""
+    a, b = _call("grep", '{"q": "a"}', id="a"), _call("grep", '{"q": "b"}', id="b")
+    model.arm(a, b, a, b, a, b)
+
+    events, _ = await _run(model, mode="unattended", dispatch=_echo)
+
+    assert events[-1].reason == "stuck"
+    assert model.hops == 4
+
+
+@pytest.mark.asyncio
+async def test_run_turn_same_call_with_a_new_result_is_progress(model):
+    """Polling is fine while the answer moves: a new result is something learned."""
+    model.arm(*[_call("grep", '{"q": "status"}', id=f"p{i}") for i in range(5)], _text("it finished"))
+    polls = iter(range(5))
+
+    async def moving(name, args):
+        return lp.ResultEnvelope(ok=True, content=f"{next(polls) * 20}% done")
+
+    events, _ = await _run(model, dispatch=moving)
+
+    assert events[-1].reason == "turn_end"
+    assert not _injected(events)
+
+
+@pytest.mark.asyncio
+async def test_run_turn_a_new_call_after_the_nudge_clears_the_streak(model):
+    model.arm(
+        _call("grep", '{"q": "x"}', id="a"),
+        _call("grep", '{"q": "x"}', id="b"),  # strike 1: nudged
+        _call("grep", '{"q": "y"}', id="c"),  # new: the streak clears
+        _call("grep", '{"q": "y"}', id="d"),  # strike 1 again, not 2
+        _text("done"),
+    )
+
+    events, _ = await _run(model, dispatch=_echo)
+
+    assert events[-1].reason == "turn_end"
+    assert len(_injected(events)) == 2
+
+
+@pytest.mark.asyncio
+async def test_run_turn_model_retries_stay_bounded_past_the_old_cap(model):
+    flaky = [ModelError("timeout", retryable=True, kind="timeout")] * 10
+    model.arm(*_distinct_greps(OLD_TASK_CAP + 5), *flaky)
+
+    events, _ = await _run(model, dispatch=_echo, budgets=_budgets(model_retries=2))
+
+    assert events[-1].reason == "model_error"
+    assert model.hops == OLD_TASK_CAP + 5 + 3, "the first failed attempt plus two re-attempts"
+
+
+@pytest.mark.asyncio
+async def test_run_turn_cancel_stops_a_long_progressing_run(model):
+    model.arm(*_distinct_greps(OLD_TASK_CAP + 50))
+    seen: list[ev.Event] = []
+    reached = asyncio.Event()
+
+    async def slow_after_the_old_cap(name, args):
+        if args["q"] >= OLD_TASK_CAP + 10:
+            reached.set()
+            await asyncio.sleep(30)
+        return await _echo(name, args)
+
+    async def drive():
+        msgs = [{"role": "user", "content": "go"}]
+        async for event in lp.run_turn(msgs, TOOLS, _budgets(), "unattended", dispatch=slow_after_the_old_cap):
+            seen.append(event)
+
+    task = asyncio.create_task(drive())
+    await asyncio.wait_for(reached.wait(), timeout=10)
+    task.cancel()
+    await asyncio.wait({task})
+
+    assert task.cancelled()
+    assert [e.reason for e in seen if isinstance(e, ev.DoneEvent)] == ["cancelled"]
 
 
 # --- errors are model input -------------------------------------------------
@@ -437,7 +549,7 @@ async def test_a_failed_finish_task_does_not_complete_the_run(model):
     model.arm(_call(lp.FINISH_TOOL, id="f"), _text("still here"))
     dispatch = _dispatch(lp.ResultEnvelope(ok=False, content="could not finish", error_kind="upstream_error"))
 
-    events, _ = await _run(model, mode="unattended", dispatch=dispatch, budgets=_budgets(max_hops=2))
+    events, _ = await _run(model, mode="unattended", dispatch=dispatch, budgets=_budgets())
 
     assert events[-1].reason != "completed"
 
@@ -446,7 +558,7 @@ async def test_a_failed_finish_task_does_not_complete_the_run(model):
 async def test_finish_task_with_bad_args_does_not_complete_the_run(model):
     model.arm(_call(lp.FINISH_TOOL, "{bad", id="f"), _text("still here"))
 
-    events, _ = await _run(model, mode="unattended", budgets=_budgets(max_hops=2))
+    events, _ = await _run(model, mode="unattended", budgets=_budgets())
 
     assert events[-1].reason != "completed"
 
@@ -564,7 +676,7 @@ async def test_an_empty_completion_does_not_spin(model):
     """A silent completion is its own terminal reason, not `model_error`."""
     model.arm(*[[mc.Finish(reason="stop")]] * 5)
 
-    events, _ = await _run(model, mode="unattended", budgets=_budgets(max_hops=5))
+    events, _ = await _run(model, mode="unattended", budgets=_budgets())
 
     assert model.hops == 1
     assert events[-1].reason == "stalled_progress"
@@ -779,9 +891,7 @@ async def test_a_bookkeeping_only_streak_ends_the_run_stalled(model):
     items = [{"text": "one", "status": "pending"}]
     model.arm(_todo(items), _todo(items, id="t2"), _todo(items, id="t3"), _todo(items, id="t4"))
 
-    events, _ = await _run(
-        model, mode="unattended", messages=_with_system(), tools=TODO_TOOLS, budgets=_budgets(max_hops=10)
-    )
+    events, _ = await _run(model, mode="unattended", messages=_with_system(), tools=TODO_TOOLS, budgets=_budgets())
 
     injected = [e for e in events if isinstance(e, ev.UserEvent)]
     assert len(injected) == 2
@@ -797,15 +907,13 @@ async def test_bookkeeping_between_real_work_never_trips_the_streak(model):
     items = [{"text": "one", "status": "pending"}]
     model.arm(
         _todo(items),
-        _call("write_file", id="w1"),
+        _call("write_file", '{"path": "f1"}', id="w1"),
         _todo(items, id="t2"),
-        _call("write_file", id="w2"),
+        _call("write_file", '{"path": "f2"}', id="w2"),
         _call(lp.FINISH_TOOL, id="c9"),
     )
 
-    events, _ = await _run(
-        model, mode="unattended", messages=_with_system(), tools=TODO_TOOLS, budgets=_budgets(max_hops=10)
-    )
+    events, _ = await _run(model, mode="unattended", messages=_with_system(), tools=TODO_TOOLS, budgets=_budgets())
 
     injected = [e for e in events if isinstance(e, ev.UserEvent)]
     assert all("does not do any" in n.text for n in injected), "never escalates past the opener"
@@ -816,14 +924,12 @@ async def test_bookkeeping_between_real_work_never_trips_the_streak(model):
 async def test_the_write_a_reminder_asked_for_is_not_charged_as_a_stall(model):
     """Asking for the list and then scolding the write is two mechanisms disagreeing."""
     model.arm(
-        _call("write_file", id="w1"),
+        _call("write_file", '{"path": "f1"}', id="w1"),
         _todo([{"text": "one", "status": "done"}]),
         _call(lp.FINISH_TOOL, id="c9"),
     )
 
-    events, _ = await _run(
-        model, mode="unattended", messages=_with_system(), tools=TODO_TOOLS, budgets=_budgets(max_hops=10)
-    )
+    events, _ = await _run(model, mode="unattended", messages=_with_system(), tools=TODO_TOOLS, budgets=_budgets())
 
     assert [e for e in events if isinstance(e, ev.UserEvent)] == []
     assert events[-1].reason == "completed"
@@ -834,15 +940,13 @@ async def test_a_mixed_hop_is_work(model):
     """`todo_write` beside a real call is a run keeping its list, not stalling."""
     items = [{"text": "one", "status": "pending"}]
     model.arm(
-        [*_todo(items)[:-1], *_call("write_file", id="w1", index=1)],
-        [*_todo(items, id="t2")[:-1], *_call("write_file", id="w2", index=1)],
-        [*_todo(items, id="t3")[:-1], *_call("write_file", id="w3", index=1)],
+        [*_todo(items)[:-1], *_call("write_file", '{"path": "f1"}', id="w1", index=1)],
+        [*_todo(items, id="t2")[:-1], *_call("write_file", '{"path": "f2"}', id="w2", index=1)],
+        [*_todo(items, id="t3")[:-1], *_call("write_file", '{"path": "f3"}', id="w3", index=1)],
         _call(lp.FINISH_TOOL, id="c9"),
     )
 
-    events, _ = await _run(
-        model, mode="unattended", messages=_with_system(), tools=TODO_TOOLS, budgets=_budgets(max_hops=10)
-    )
+    events, _ = await _run(model, mode="unattended", messages=_with_system(), tools=TODO_TOOLS, budgets=_budgets())
 
     assert [e for e in events if isinstance(e, ev.UserEvent)] == []
     assert events[-1].reason == "completed"
@@ -856,9 +960,7 @@ async def test_the_stale_reminder_fires_once_after_real_work(model):
     """Work landed and the list did not move: that, and nothing else, asks for a write."""
     model.arm(_call("write_file", id="w1"), _call("write_file", id="w2"), _call(lp.FINISH_TOOL, id="c9"))
 
-    _, msgs = await _run(
-        model, mode="unattended", messages=_with_system(), tools=TODO_TOOLS, budgets=_budgets(max_hops=10)
-    )
+    _, msgs = await _run(model, mode="unattended", messages=_with_system(), tools=TODO_TOOLS, budgets=_budgets())
 
     reminders = [m for m in msgs if m["role"] == "user" and "checklist is behind" in str(m.get("content"))]
     assert len(reminders) == 1, "asked once per staleness, not once per hop"
@@ -869,9 +971,7 @@ async def test_a_run_that_has_done_nothing_is_never_asked_for_a_list(model):
     """Before any work there is nothing to be behind on."""
     model.arm(_call("grep"), _call("grep", id="g2"), _call(lp.FINISH_TOOL, id="c9"))
 
-    _, msgs = await _run(
-        model, mode="unattended", messages=_with_system(), tools=TODO_TOOLS, budgets=_budgets(max_hops=10)
-    )
+    _, msgs = await _run(model, mode="unattended", messages=_with_system(), tools=TODO_TOOLS, budgets=_budgets())
 
     assert not [m for m in msgs if m["role"] == "user" and "checklist is behind" in str(m.get("content"))], (
         "a read leaves nothing for the list to record"
@@ -888,9 +988,7 @@ async def test_writing_the_list_settles_it(model):
         _call(lp.FINISH_TOOL, id="c9"),
     )
 
-    _, msgs = await _run(
-        model, mode="unattended", messages=_with_system(), tools=TODO_TOOLS, budgets=_budgets(max_hops=10)
-    )
+    _, msgs = await _run(model, mode="unattended", messages=_with_system(), tools=TODO_TOOLS, budgets=_budgets())
 
     reminders = [m for m in msgs if m["role"] == "user" and "checklist is behind" in str(m.get("content"))]
     assert len(reminders) == 1
@@ -900,6 +998,14 @@ def test_the_stall_streak_is_a_budget_and_not_a_constant():
     """`grep _BARE_TEXT_LIMIT` finds nothing: the number is config, like every other budget."""
     assert not hasattr(lp, "_BARE_TEXT_LIMIT")
     assert lp.Budgets.load("unattended").stall_streak == int(lp.config.get("budgets.stall_streak"))
+
+
+def test_budgets_load_has_no_per_task_hop_cap():
+    """The stop for a looping run is the stuck streak; the ceiling sits far above it."""
+    budgets = lp.Budgets.load("attended")
+    assert not hasattr(budgets, "max_hops")
+    assert budgets.stuck_streak == int(lp.config.get("budgets.stuck_streak"))
+    assert budgets.hop_ceiling >= 5 * OLD_TASK_CAP
 
 
 # --- intent outranks mechanism --------------------------------------------------

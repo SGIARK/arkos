@@ -343,14 +343,24 @@ def continue_nudge(finish_tool: str) -> str:
 
 
 def finish_nudge(finish_tool: str, hops_left: int) -> str:
-    """Build the reminder an unattended run gets once, before its hops run out.
+    """Build the reminder an unattended run gets as its unproductive streak nears the end.
 
-    The loop injects it as a `user` event with `source: system`.
+    `hops_left` is how many more unproductive hops the run may take before it ends
+    as stalled. The loop injects it as a `user` event with `source: system`.
     """
     hops = "1 hop" if hops_left == 1 else f"{hops_left} hops"
     return (
         f"You have {hops} left and have not called {finish_tool}. "
         f"Finish the work and call {finish_tool}, or call it with a summary of what blocked you."
+    )
+
+
+def repeat_nudge() -> str:
+    """The answer to a hop whose every call repeated an earlier call and got the same result."""
+    return (
+        "That hop repeated calls you already made, with the same arguments, and got the same "
+        "results, so nothing moved. Do something different, or stop and say what is blocking "
+        "you. Repeating them again ends the run as stuck."
     )
 
 

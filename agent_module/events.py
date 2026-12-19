@@ -26,8 +26,12 @@ DoneReason = Literal[
     # A human pressed Stop: the run is held and the mode kept, not a failure.
     "stopped",
     "completed",
+    # The hop safety ceiling (`budgets.hop_ceiling`), a runaway-cost backstop.
     "max_hops",
     "wall_clock",
+    # The run kept repeating itself: `budgets.stuck_streak` hops in a row whose
+    # every call had been made before, with the same arguments and result.
+    "stuck",
     # No work from the model: an empty reply, or a third consecutive bare-text hop.
     "stalled_progress",
     "model_error",
@@ -44,6 +48,7 @@ TERMINAL_REASONS: frozenset[str] = frozenset(
         "completed",
         "max_hops",
         "wall_clock",
+        "stuck",
         "stalled_progress",
         "model_error",
         "internal_error",

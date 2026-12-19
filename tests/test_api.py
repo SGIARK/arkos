@@ -503,7 +503,7 @@ async def test_the_snapshot_carries_the_mode_and_the_recent_events(client):
 
     assert body["status"] == "idle"
     assert body["mode"] == "attended", "the snapshot dropped the mode"
-    assert body["hops_max"] == 6
+    assert body["hops_max"] == int(api._cfg("budgets.hop_ceiling")), "the meter reads the ceiling"
     assert [e["kind"] for e in body["recent_events"]] == ["user", "content"]
 
 

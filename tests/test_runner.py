@@ -841,10 +841,12 @@ async def test_a_tools_status_reaches_the_stream(model, tools, monkeypatch):
 
 @pytest.fixture
 def small_budgets(monkeypatch):
-    """A hop cap low enough that a run exhausts it in a few round trips."""
+    """A hop ceiling low enough that a run reaches it in a few round trips."""
 
     def load(mode="attended"):
-        return runner.Budgets(max_hops=2, wall_clock_s=30.0, per_tool_attempts=3, model_retries=1, stall_streak=3)
+        return runner.Budgets(
+            hop_ceiling=2, wall_clock_s=30.0, per_tool_attempts=3, model_retries=1, stall_streak=3, stuck_streak=2
+        )
 
     monkeypatch.setattr(runner.Budgets, "load", load)
 
@@ -864,7 +866,7 @@ async def test_an_unattended_run_completes_only_through_finish_task(model, tools
 
 
 async def test_text_alone_never_completes_an_unattended_run(model, tools, small_budgets):
-    """An unattended run that only produces text ends as failed with reason max_hops."""
+    """An unattended run that only produces text, here until the ceiling, ends as failed with max_hops."""
     session_id = await _session(mode="unattended")
     await slog.append(session_id, UserEvent(text="do the thing"))
     model.arm(_text("I have finished!"), _text("Truly finished."), _text("Done."))
@@ -889,14 +891,14 @@ async def test_the_nudge_lands_in_the_transcript_before_the_budget_runs_out(mode
 
     users = [e.event for e in await slog.get_events(session_id) if e.event.kind == "user"]
 
-    assert [u.source for u in users] == ["human", "system"]
-    assert "finish_task" in users[1].text
+    assert [u.source for u in users] == ["human", "system", "system"]
+    assert all("finish_task" in u.text for u in users[1:])
 
 
 async def test_a_bookkeeping_loop_ends_the_run_rather_than_reading_as_progress(model, monkeypatch):
     """The Mercari shape end to end: identical `todo_write` hops must land a terminal.
 
-    Nothing is capped here except the streak — the hop budget is the real one — so
+    Nothing is capped here except the streak (the hop ceiling is the real one), so
     what ends this run is the corrected progress definition and nothing else (12.3.9).
     """
     session_id = await _session(mode="unattended")
