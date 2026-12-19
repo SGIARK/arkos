@@ -988,7 +988,7 @@ function AuthAside() {
   return (
     <div className="auth-aside">
       <div className="auth-mark">
-        <span className="glyph">A</span>
+        <span className="glyph">a</span>
         <span className="pip" />
         <span className="word">arkos</span>
       </div>
