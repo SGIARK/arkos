@@ -26,7 +26,7 @@ from tests.dbgate import require_db
 from tests.runner_tasks import cancel_and_forget
 from tests.test_api import _supabase_token
 from tool_module.envelope import ResultEnvelope, ToolContext, ToolSpec, execute, ok
-from tool_module.tools.control import FinishTask, ProposePlan
+from tool_module.tools.control import Ask, FinishTask, ProposePlan
 
 pytestmark = pytest.mark.asyncio
 
@@ -122,15 +122,21 @@ def _text(words: str) -> list[Any]:
     return [mc.TextDelta(text=words), mc.Finish(reason="stop")]
 
 
+# Armed as a hop, it blocks until the turn is stopped: a turn caught mid-thought.
+HANG = "hang"
+
+
 @pytest.fixture
 def model(monkeypatch):
     """Arm the model with one delta list per hop; an unarmed hop says `done`."""
-    hops: list[list[Any]] = []
+    hops: list[Any] = []
 
     def generate(messages, tools=None, **kw):
         deltas = hops.pop(0) if hops else _text("done")
 
         async def stream():
+            if deltas == HANG:
+                await asyncio.Event().wait()
             for delta in deltas:
                 await asyncio.sleep(0)
                 yield delta
@@ -171,7 +177,7 @@ class _Note:
 def tools(monkeypatch):
     """The real plan and finish tools, a gated send and a note, dispatched through `execute`."""
     ran: list[str] = []
-    table = {t.spec.name: t for t in (ProposePlan(), FinishTask(), _Gated(ran), _Note(ran))}
+    table = {t.spec.name: t for t in (ProposePlan(), FinishTask(), Ask(), _Gated(ran), _Note(ran))}
 
     async def manifest(user_id, mcp=None, session_id=None):
         return runner.registry.Manifest(specs=[t.spec for t in table.values()])
@@ -335,6 +341,7 @@ async def test_drive_plan_mode_declined_plan_runs_nothing(client, model, tools):
 
 
 async def test_drive_autopilot_does_not_park_on_an_unasked_plan(client, model, tools):
+    """Buddy's auto semantics: an unasked plan is shown, nothing waits on it, the work goes on."""
     session_id = await _session(await _user(client))
     await slog.append(session_id, UserEvent(text="file the receipts"))
     model.extend([_call("propose_plan", PLAN), _call("write_note", {}, call_id="c2"), _text("filed")])
@@ -344,8 +351,21 @@ async def test_drive_autopilot_does_not_park_on_an_unasked_plan(client, model, t
 
     results = [e.event for e in await slog.get_events(session_id) if isinstance(e.event, ToolResultEvent)]
     assert (await _status(session_id), await _approval_kinds(session_id)) == ("idle", [])
-    assert tools == ["write_note"], "the work went on past the refused plan"
-    assert results[0].ok is False and "autopilot" in results[0].content
+    assert tools == ["write_note"], "the work went on past the shown plan"
+    assert results[0].ok is True and "nothing waits on it" in results[0].content
+
+
+async def test_drive_autopilot_shows_an_invalid_unasked_plan_as_its_error(client, model, tools):
+    """Shown only once it passes the tool's own checks, so a broken plan is told why."""
+    session_id = await _session(await _user(client))
+    await slog.append(session_id, UserEvent(text="file the receipts"))
+    model.append(_call("propose_plan", {"goal": "tidy"}))
+
+    await runner.start(session_id)
+    await _settle(session_id)
+
+    results = [e.event for e in await slog.get_events(session_id) if isinstance(e.event, ToolResultEvent)]
+    assert results[0].ok is False and "done_when" in results[0].content
 
 
 async def test_drive_autopilot_still_parks_when_the_human_asked_for_a_plan(client, model, tools):
@@ -395,10 +415,167 @@ async def test_drive_autopilot_runs_a_gated_call_only_after_approve(client, mode
 
 async def test_plan_gate_open_is_closed_only_for_an_unasked_attended_autopilot_turn():
     def gate(mode: str, work_mode: str, requested: bool) -> bool:
-        session = SimpleNamespace(mode=mode, work_mode=work_mode)
-        return runner.plan_gate_open(session, plan_requested=requested)
+        session = SimpleNamespace(mode=mode, work_mode=work_mode, plan_requested=requested)
+        return runner.plan_gate_open(session)
 
     assert gate("attended", "autopilot", False) is False
     assert gate("attended", "autopilot", True) is True
     assert gate("attended", "plan", False) is True
     assert gate("unattended", "autopilot", False) is True
+
+
+async def test_plan_hold_is_on_only_for_an_attended_plan_mode_turn():
+    def hold(mode: str, work_mode: str) -> bool:
+        return runner.plan_hold(SimpleNamespace(mode=mode, work_mode=work_mode))
+
+    assert hold("attended", "plan") is True
+    assert hold("unattended", "plan") is False, "an approved plan is running"
+    assert hold("attended", "autopilot") is False
+
+
+# --- the plan request outlives the turn that carried it ------------------------------
+
+
+async def _plan_requested(session_id: str) -> bool:
+    return bool(await pool.fetchval("SELECT plan_requested FROM sessions WHERE id = $1", uuid.UUID(session_id)))
+
+
+async def test_a_stopped_and_resumed_plan_turn_still_parks_on_its_plan(client, model, tools):
+    """The run button's plan turn, stopped before it proposed and resumed, is still a plan turn."""
+    session_id = await _session(await _user(client))
+    await slog.append(session_id, UserEvent(text="file the receipts"))
+    model.extend([HANG, _call("propose_plan", PLAN), _call("write_note", {}, call_id="c2")])
+
+    await runner.start(session_id, reason="plan_requested")
+    for _ in range(200):
+        if not model or model[0] != HANG:
+            break
+        await asyncio.sleep(0.01)
+    stopped = await client.post(f"/sessions/{session_id}/stop")
+    await _settle(session_id)
+    between = (await _status(session_id), await _plan_requested(session_id))
+
+    resumed = await client.post(f"/sessions/{session_id}/resume")
+    await _settle(session_id)
+
+    assert stopped.status_code == 202 and between == ("idle", True)
+    assert resumed.status_code == 202
+    assert (await _status(session_id), await _approval_kinds(session_id)) == ("awaiting_approval", ["plan"])
+    assert tools == [], "the resumed plan turn acted before its plan was approved"
+    assert await _plan_requested(session_id) is False, "the proposal answered the ask"
+
+
+async def test_a_plan_turn_that_asks_first_still_parks_on_its_plan(client, model, tools):
+    """An `ask` answered before the plan wakes a turn whose reason is `answered`, not a plan reason."""
+    session_id = await _session(await _user(client))
+    await slog.append(session_id, UserEvent(text="file the receipts"))
+    model.append(_call("ask", {"question": "which year?"}))
+    await runner.start(session_id, reason="plan_requested")
+    await _settle(session_id)
+    question = (await approvals.open_for(session_id))[0]
+
+    model.extend([_call("propose_plan", PLAN, call_id="c2"), _call("write_note", {}, call_id="c3")])
+    answered = await client.post(f"/approvals/{question.id}/respond", json={"answer": "2026"})
+    await _settle(session_id)
+
+    assert (question.kind, answered.status_code) == ("ask", 202)
+    assert (await _status(session_id), await _approval_kinds(session_id)) == ("awaiting_approval", ["ask", "plan"])
+    assert tools == []
+
+
+async def test_a_plan_request_is_read_from_the_row_not_the_process(client, model, tools):
+    """A restart forgets everything in memory; the stored ask still opens the gate."""
+    session_id = await _session(await _user(client))
+    await pool.execute("UPDATE sessions SET plan_requested = true WHERE id = $1", uuid.UUID(session_id))
+    await slog.append(session_id, UserEvent(text="file the receipts"))
+    model.append(_call("propose_plan", PLAN))
+
+    await runner.start(session_id, reason="woken")
+    await _settle(session_id)
+
+    assert (await _status(session_id), await _approval_kinds(session_id)) == ("awaiting_approval", ["plan"])
+
+
+# --- plan mode cannot act before its plan is approved --------------------------------
+
+
+@pytest.mark.parametrize("reason", ["plan_requested", "resumed", "answered"])
+async def test_plan_mode_holds_an_acting_call_before_the_plan_is_approved(client, model, tools, reason):
+    """However the turn started (a message, a resume, a reopen's answer), plan mode reads the row."""
+    session_id = await _session(await _user(client), work_mode="plan")
+    await slog.append(session_id, UserEvent(text="file the receipts"))
+    model.extend([_call("write_note", {}), _call("propose_plan", PLAN, call_id="c2")])
+
+    await runner.start(session_id, reason=reason)
+    await _settle(session_id)
+
+    results = [e.event for e in await slog.get_events(session_id) if isinstance(e.event, ToolResultEvent)]
+    assert tools == [], "plan mode acted before its plan was approved"
+    assert results[0].ok is False and "plan mode" in results[0].content
+    assert (await _status(session_id), await _approval_kinds(session_id)) == ("awaiting_approval", ["plan"])
+
+
+async def test_plan_mode_after_a_mode_switch_mid_session_holds_the_next_turn(client, model, tools):
+    """Toggled to plan on an idle autopilot session: the next turn holds, with no message in between."""
+    session_id = await _session(await _user(client))
+    switched = await client.put(f"/sessions/{session_id}/work_mode", json={"work_mode": "plan"})
+    await slog.append(session_id, UserEvent(text="file the receipts"))
+    model.append(_call("write_note", {}))
+
+    await runner.start(session_id, reason="resumed")
+    await _settle(session_id)
+
+    assert switched.status_code == 200
+    assert tools == []
+
+
+async def test_plan_mode_never_auto_approves_a_gated_call(client, model, tools, monkeypatch):
+    """`approvals.attended_auto_approve` waives the gate on autopilot, never under the plan hold."""
+    real = runner._cfg
+
+    def cfg(key: str, default: Any = None) -> Any:
+        return True if key == "approvals.attended_auto_approve" else real(key, default)
+
+    monkeypatch.setattr(runner, "_cfg", cfg)
+    session_id = await _session(await _user(client), work_mode="plan")
+    await slog.append(session_id, UserEvent(text="email the accountant"))
+    model.append(_call(GATED_TOOL, {"to": "accountant@example.com"}))
+
+    await runner.start(session_id, reason="plan_requested")
+    await _settle(session_id)
+
+    assert await _status(session_id) == "awaiting_approval"
+    assert tools == []
+
+
+async def test_plan_mode_runs_a_gated_call_the_human_approved(client, model, tools):
+    """Approving that exact call is consent to it, plan or no plan: it runs once."""
+    session_id = await _session(await _user(client), work_mode="plan")
+    await slog.append(session_id, UserEvent(text="email the accountant"))
+    model.append(_call(GATED_TOOL, {"to": "accountant@example.com"}))
+    await runner.start(session_id, reason="plan_requested")
+    await _settle(session_id)
+
+    row = (await approvals.open_for(session_id))[0]
+    response = await client.post(f"/approvals/{row.id}/respond", json={"answer": "approve"})
+    await _settle(session_id)
+
+    assert response.status_code == 202
+    assert tools == [GATED_TOOL]
+
+
+async def test_plan_mode_acts_once_its_plan_is_approved(client, model, tools):
+    """The hold lifts exactly when the plan is approved, and not before."""
+    session_id = await _session(await _user(client), work_mode="plan")
+    await slog.append(session_id, UserEvent(text="file the receipts"))
+    model.extend([_call("write_note", {}), _call("propose_plan", PLAN, call_id="c2")])
+    await runner.start(session_id, reason="plan_requested")
+    await _settle(session_id)
+    before = list(tools)
+
+    plan = (await approvals.open_for(session_id))[0]
+    model.extend([_call("write_note", {}, call_id="c3"), _call("finish_task", {"summary": "filed"}, call_id="c4")])
+    await client.post(f"/approvals/{plan.id}/respond", json={"answer": "approve"})
+    await _settle(session_id)
+
+    assert (before, tools) == ([], ["write_note"])

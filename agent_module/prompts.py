@@ -175,7 +175,8 @@ it can be answered. Prefer the tool whenever acting on a guess would be expensiv
 _AUTOPILOT = """
 # Autopilot
 This session is on autopilot: work on what the human asks, directly. Do not propose a
-plan unless they ask for one; an unasked proposal is refused and the work goes on.
+plan unless they ask for one; an unasked proposal is shown to them, nothing waits on it,
+and the work goes on.
 Autopilot changes nothing about approval: a tool that needs it still waits for the human.
 """
 
@@ -183,7 +184,8 @@ _PLAN_MODE = """
 # Plan mode
 This session is in plan mode: the human wants to approve a plan before any work happens.
 When they ask for something, call propose_plan BEFORE acting on it. Read what you need to
-plan well, but change nothing until the plan is approved; approving it starts the run.
+plan well, but change nothing until the plan is approved: until then a tool that would act
+without asking does not run, and approving the plan is what starts the run.
 """
 
 _UNATTENDED = """
