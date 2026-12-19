@@ -552,11 +552,14 @@ async def test_the_hop_meter_does_not_repeat_on_a_model_retry(model):
 @pytest.mark.asyncio
 async def test_a_truncated_reply_is_not_a_clean_turn_end(model):
     """finish_reason 'length' means max_tokens cut it off mid-thought."""
-    model.arm([mc.TextDelta(text="half a sen"), mc.Finish(reason="length")])
+    model.arm([mc.TextDelta(text="half a sen"), mc.Finish(reason="length", usage={"completion_tokens": 260})])
 
     events, _ = await _run(model)
 
-    assert events[-1].reason == "context_overflow"
+    # The reply ran out of output tokens; calling it an input overflow would send
+    # the operator after the wrong limit.
+    assert events[-1].reason == "output_truncated"
+    assert any(isinstance(e, ev.StatusEvent) and "after 260 tokens" in e.label for e in events)
 
 
 @pytest.mark.asyncio
@@ -666,11 +669,15 @@ async def test_a_blob_store_that_fails_costs_the_tail_not_the_turn(model):
 
 @pytest.mark.asyncio
 async def test_context_overflow_is_its_own_terminal_reason(model):
-    model.arm(ModelError("too long", retryable=False, kind="context_overflow"))
+    """Refused on the first call and on every bounded retry: its own terminal, said plainly."""
+    too_long = ModelError("too long", retryable=False, kind="context_overflow")
+    model.arm(too_long, too_long, too_long)
 
     events = [e async for e in lp.run_turn([], TOOLS, _budgets(), "attended", dispatch=_never)]
 
     assert events[-1].reason == "context_overflow"
+    assert model.hops == 1 + lp.compaction.DEFAULT_OVERFLOW_RETRIES
+    assert any(isinstance(e, ev.StatusEvent) and "still exceeds" in e.label for e in events)
 
 
 async def _never(name, args):
@@ -953,3 +960,143 @@ async def test_a_recorded_cancel_still_writes_its_terminal():
 async def test_an_unrecorded_cancellation_is_read_as_a_cancel():
     """No recorded intent reads as a cancel: a written terminal beats an idle session."""
     assert await _cancel_during_hop(None) == ["cancelled"]
+
+
+# --- compaction before every call, at a small context limit ----------------------
+
+# The reported serving cap: llm.max_tokens 8192 is above it, so the reserve is clamped.
+SMALL_WINDOW = lp.compaction.context.capacity_from(7823, 8192, 256, 0.25)
+SUMMARY = "SUMMARY: the user asked about receipts; grep found three"
+
+
+@pytest.fixture
+def small_model(monkeypatch):
+    """A model that answers compaction summaries itself and plays `hops` for real calls."""
+
+    class Recorder:
+        def __init__(self):
+            self.hops = []
+            self.sent = []
+            self.summaries = 0
+
+        def generate(self, messages, tools=None, **kw):
+            if messages and messages[0].get("content") == lp.prompts.SUMMARY_SYSTEM:
+                self.summaries += 1
+                deltas = _text(SUMMARY)
+            else:
+                self.sent.append(([dict(m) for m in messages], tools))
+                deltas = self.hops.pop(0) if self.hops else _text("final answer")
+
+            async def gen():
+                if isinstance(deltas, BaseException):
+                    raise deltas
+                for d in deltas:
+                    yield d
+
+            return gen()
+
+    recorder = Recorder()
+    monkeypatch.setattr(mc, "generate", recorder.generate)
+    return recorder
+
+
+def _long_history(request: str, exchanges: int = 8, size: int = 1600) -> list[dict]:
+    messages = [{"role": "system", "content": "You are arkos."}]
+    for i in range(exchanges):
+        messages.append({"role": "user", "content": f"q{i} " + "q" * size})
+        messages.append({"role": "assistant", "content": f"a{i} " + "a" * size})
+    messages.append({"role": "user", "content": request})
+    return messages
+
+
+async def _drive(messages, *, window, dispatch=None, mode="attended"):
+    return [
+        e async for e in lp.run_turn(messages, TOOLS, _budgets(), mode, dispatch=dispatch or _dispatch(), window=window)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_turn_compacts_across_the_threshold_and_still_answers(small_model):
+    """Below 80% the first call goes as is; a big result pushes the next past it; it compacts to 40%."""
+    request = "REQUEST-42: total the receipts from March"
+    messages = _long_history(request, exchanges=4)
+    window = lp.compaction.Window(capacity=SMALL_WINDOW)
+    schemas = [t.to_openai() for t in TOOLS]
+    assert not window.over_threshold(messages, schemas), "the run must start under the threshold"
+    small_model.hops = [_call("grep", '{"q":"receipt"}', id="g1"), _text("the total is 12")]
+    big = lp.ResultEnvelope(ok=True, content="receipt line\n" * 600)
+
+    events = await _drive(messages, window=window, dispatch=_dispatch(big))
+
+    first, second = small_model.sent[0][0], small_model.sent[1][0]
+    assert len(first) == len(_long_history(request, exchanges=4)), "the first call went uncompacted"
+    assert small_model.summaries >= 1
+    assert window.measure(second, small_model.sent[1][1]) <= window.compact_to * SMALL_WINDOW.usable
+    assert {"role": "user", "content": request} in second, "the latest request is kept verbatim"
+    assert any(SUMMARY in str(m["content"]) for m in second)
+    assert any(isinstance(e, ev.ViewTransformEvent) for e in events)
+    assert isinstance(events[-1], ev.DoneEvent) and events[-1].reason == "turn_end"
+
+
+@pytest.mark.asyncio
+async def test_run_turn_compacts_on_the_finish_nudge_path(small_model):
+    """An unattended run's nudged hops are calls too, and each is fitted first."""
+    request = "REQUEST-9: file the report"
+    messages = _long_history(request, exchanges=12)
+    small_model.hops = [_text("thinking aloud"), _call(lp.FINISH_TOOL, "{}", id="f1")]
+
+    events = await _drive(messages, window=lp.compaction.Window(capacity=SMALL_WINDOW), mode="unattended")
+
+    assert events[-1].reason == "completed"
+    usable = SMALL_WINDOW.usable
+    window = lp.compaction.Window(capacity=SMALL_WINDOW)
+    for sent, tools in small_model.sent:
+        assert window.measure(sent, tools) < window.compact_at * usable
+
+
+@pytest.mark.asyncio
+async def test_run_turn_calibrates_the_estimate_from_reported_prompt_tokens(small_model):
+    """The provider counting three times the estimate makes the next call compact."""
+    messages = _long_history("REQUEST-3: go", exchanges=4)
+    window = lp.compaction.Window(capacity=SMALL_WINDOW)
+    schemas = [t.to_openai() for t in TOOLS]
+    reported = 3 * window.raw(messages, schemas)
+    small_model.hops = [
+        [
+            mc.ToolCallDelta(index=0, id="g1", name="grep", arguments="{}"),
+            mc.Finish("tool_calls", {"prompt_tokens": reported}),
+        ],
+        _text("done"),
+    ]
+
+    await _drive(messages, window=window)
+
+    assert window.calibration.ratio > 2.5
+    assert small_model.summaries >= 1, "the calibrated estimate crossed the threshold"
+
+
+@pytest.mark.asyncio
+async def test_run_turn_an_overflow_refusal_compacts_harder_and_continues(small_model):
+    """The estimate let it through and the provider refused: compact, re-send, uncharged."""
+    request = "REQUEST-5: go"
+    messages = _long_history(request, exchanges=4)
+    small_model.hops = [ModelError("maximum context length", retryable=False, kind="context_overflow"), _text("ok")]
+
+    events = await _drive(messages, window=lp.compaction.Window(capacity=SMALL_WINDOW))
+
+    assert events[-1].reason == "turn_end"
+    assert len(small_model.sent[1][0]) < len(small_model.sent[0][0])
+    assert {"role": "user", "content": request} in small_model.sent[1][0]
+    assert [e.hops_used for e in events if isinstance(e, ev.BudgetEvent)] == [1]
+
+
+@pytest.mark.asyncio
+async def test_run_turn_fails_clearly_when_the_fixed_part_cannot_fit(small_model):
+    """A system prompt bigger than the window is not sent at all; the reason says why."""
+    messages = [{"role": "system", "content": "s" * 40000}, {"role": "user", "content": "hi"}]
+
+    events = await _drive(messages, window=lp.compaction.Window(capacity=SMALL_WINDOW))
+
+    assert small_model.sent == []
+    assert events[-1].reason == "context_overflow"
+    assert any(isinstance(e, ev.StatusEvent) and "does not fit" in e.label for e in events)

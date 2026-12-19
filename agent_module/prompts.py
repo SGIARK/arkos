@@ -387,3 +387,27 @@ def bookkeeping_nudge(finish_tool: str) -> str:
         f"so nothing moved. Take the next real step, or call {finish_tool} with what you did "
         "and what blocked you. Writing the list again is not an exit."
     )
+
+
+# The compaction summariser's instructions. A separate request with no tools,
+# so it is told plainly what to keep: the run continues from this text alone.
+SUMMARY_SYSTEM = (
+    "You compress the earlier part of a working session so it can continue in a small context "
+    "window. Write a terse summary in plain prose or bullets: what the user asked for, decisions "
+    "made, facts and values found (names, ids, paths, numbers), what was done with which tools and "
+    "what they returned, and what is still open. Keep exact identifiers. Do not invent anything, "
+    "do not address the user, and do not call tools."
+)
+
+
+def summary_request(so_far: str, part: str) -> str:
+    """One summariser call's user message: the summary so far, folded with the next part."""
+    return f"Summary so far:\n{so_far or '(none)'}\n\nNext part of the session:\n{part}\n\nReturn the updated summary."
+
+
+def compacted_context(summary: str) -> str:
+    """The message that stands in the working context for the summarised messages."""
+    return (
+        "[Earlier messages in this session were summarised to fit the context window. The full "
+        "history is kept in the session log.]\n" + summary
+    )

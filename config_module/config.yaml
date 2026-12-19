@@ -70,6 +70,21 @@ context:
   # the context ladder starts clearing the oldest blob-backed results.
   recovery_threshold: 0.8
   chars_per_token: 4              # characters per token in the estimate; there is no tokenizer for this model
+  # Usable input capacity = llm.context_window - output reserve - safety margin,
+  # where the output reserve is llm.max_tokens clamped to max_output_fraction of
+  # the window (so a max_tokens above the serving cap cannot consume it all).
+  # Before EVERY model call the estimate (system prompt, tool specs, template
+  # overhead and messages, scaled by the provider's reported prompt_tokens) is
+  # checked: at compact_at of usable capacity the working context is summarised
+  # down to compact_to. The session log is never rewritten. If the real limit
+  # is smaller than the model's advertised one (a KV cache sized below it), set
+  # llm.context_window to the real one.
+  compact_at: 0.8
+  compact_to: 0.4
+  safety_margin_tokens: 256       # headroom for estimate error, capped at a tenth of the window
+  max_output_fraction: 0.25       # the most of the window the output reserve may take
+  overflow_retries: 2             # harder compactions after the provider still refuses, then fail
+  summary_max_tokens: 512         # output cap of one compaction summary call
   turns: 50                       # short-term transcript window; not read yet
 
 store:

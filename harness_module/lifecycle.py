@@ -40,7 +40,7 @@ ALLOWED: frozenset[tuple[str, str]] = frozenset(
         ("running", "idle"),  # done{turn_end}: attended, the model stopped calling tools
         ("running", "awaiting_approval"),  # a park tool
         ("running", "completed"),  # done{completed}
-        ("running", "failed"),  # done{max_hops|wall_clock|model_error|context_overflow|interrupted}
+        ("running", "failed"),  # done{max_hops|wall_clock|model_error|context_overflow|output_truncated|interrupted}
         ("running", "cancelled"),
         ("idle", "running"),  # a human sends a message
         ("idle", "cancelled"),

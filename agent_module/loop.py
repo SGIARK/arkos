@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from agent_module import prompts
+from agent_module import compaction, prompts
 from agent_module.events import (
     TODO_TOOL,
     BudgetEvent,
@@ -24,6 +24,7 @@ from agent_module.events import (
     ToolCallEvent,
     ToolResultEvent,
     UserEvent,
+    ViewTransformEvent,
 )
 from config_module.loader import cfg as _cfg
 from config_module.loader import config
@@ -37,6 +38,11 @@ Mode = Literal["attended", "unattended"]
 
 # The only tool that ends an unattended run.
 FINISH_TOOL = "finish_task"
+
+# The ladder rung a summary compaction records; rung 1 is the fold's result clearing.
+COMPACTION_RUNG = 2
+# After the provider refuses a request the estimate allowed, trust the estimate this much less.
+_OVERFLOW_WIDEN = 1.25
 
 
 def _require(key: str) -> Any:
@@ -158,6 +164,7 @@ async def run_turn(
     steer: Steer | None = None,
     teardown_intent: TeardownIntent | None = None,
     todo_items: Sequence[dict[str, Any]] = (),
+    window: compaction.Window | None = None,
 ) -> AsyncIterator[Event]:
     """Run one turn to its end, yielding events as they happen.
 
@@ -170,6 +177,8 @@ async def run_turn(
         steer: anything the human has said since it was last asked; called once per hop.
         todo_items: the checklist the log ends on, so a resumed run states the list it
             actually has rather than claiming it has none.
+        window: the context budget; from config when None. Before every model call the
+            working context is compacted once it reaches `compact_at` of usable capacity.
 
     Yields:
         Events from the vocabulary, ending with exactly one `done`.
@@ -195,6 +204,13 @@ async def run_turn(
     # Set when work landed and the list did not move; cleared by the write it draws.
     list_stale = False
     reminded = False
+    window = window or compaction.Window.from_config()
+    # The latest HUMAN request, by identity: compaction keeps it verbatim. The
+    # loop's own nudges are user messages too, and never take its place.
+    latest_request = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+    overflow_retries = 0
+    # Set after the provider refused the context: the next fit compacts at this level.
+    force_level: int | None = None
 
     while True:
         if hops_used >= budgets.max_hops:
@@ -218,7 +234,8 @@ async def run_turn(
         # Not an event: the endpoint that accepted the message already logged it.
         if steer is not None:
             for said in await steer():
-                messages.append({"role": "user", "content": said})
+                latest_request = {"role": "user", "content": said}
+                messages.append(latest_request)
 
         if mode == "unattended":
             # Replaced in place, never appended: one copy of the list, carried where
@@ -236,16 +253,31 @@ async def run_turn(
         try:
             # Bounds the whole hop, model plus tools.
             async with asyncio.timeout(remaining):
+                fitted, fits = await _fit_context(
+                    messages, schemas, window, pinned=latest_request, level=force_level, options=options
+                )
+                force_level = None
+                for event in fitted:
+                    yield event
+                if not fits:
+                    yield DoneEvent(reason="context_overflow")
+                    return
+
+                sent_estimate = window.raw(messages, schemas)
                 async for delta in model_client.generate(messages, schemas, source=source, options=options):
                     event = hop.absorb(delta)
                     if event is not None:
                         yield event
+                window.calibration.observe(sent_estimate, (hop.usage or {}).get("prompt_tokens"))
+                overflow_retries = 0
 
                 calls = hop.finish(seen_ids)
 
                 if hop.truncated and not calls:
+                    # The REPLY ran out of tokens; the input fit, so this is not an overflow.
                     messages.append({"role": "assistant", "content": hop.text})
-                    yield DoneEvent(reason="context_overflow")
+                    yield StatusEvent(label=_truncated_label(hop.usage))
+                    yield DoneEvent(reason="output_truncated")
                     return
 
                 if not calls:
@@ -325,9 +357,31 @@ async def run_turn(
             yield DoneEvent(reason="wall_clock")
             return
         except ModelError as e:
+            if e.kind == "context_overflow" and overflow_retries < window.overflow_retries:
+                # The estimate let through what the provider refused: compact harder and
+                # re-attempt the same hop, uncharged, a bounded number of times.
+                overflow_retries += 1
+                force_level = overflow_retries
+                window.calibration.widen(_OVERFLOW_WIDEN)
+                reattempt = True
+                logger.warning(
+                    "hop exceeded the context window, compacting (%d/%d): %s",
+                    overflow_retries,
+                    window.overflow_retries,
+                    e,
+                )
+                yield StatusEvent(
+                    label=f"the model refused the context as too long; compacting harder "
+                    f"({overflow_retries}/{window.overflow_retries})"
+                )
+                continue
             if e.kind == "context_overflow":
                 # A recoverable condition, kept out of the model_error bucket.
-                logger.error("hop exceeded the context window: %s", e)
+                logger.error("hop exceeded the context window after %d compaction(s): %s", overflow_retries, e)
+                yield StatusEvent(
+                    label=f"the context still exceeds the model's window after {overflow_retries} compaction "
+                    "retries; the history is kept, but this request cannot be sent"
+                )
                 yield DoneEvent(reason="context_overflow")
                 return
             if e.retryable and model_retries < budgets.model_retries:
@@ -356,12 +410,82 @@ async def run_turn(
             return
 
 
+async def _fit_context(
+    messages: list[dict[str, Any]],
+    schemas: list[dict[str, Any]],
+    window: compaction.Window,
+    *,
+    pinned: dict[str, Any] | None,
+    level: int | None,
+    options: dict[str, Any] | None,
+) -> tuple[list[Event], bool]:
+    """Compact the working context IN PLACE when the next call would reach the threshold.
+
+    `level` forces a compaction at that level (the provider refused the last one).
+    Escalates levels until the request fits the usable capacity or the retries run
+    out. Returns the events to yield, and whether the request now fits.
+    """
+    if not window.enabled:
+        return [], True
+    before = window.measure(messages, schemas)
+    events: list[Event] = []
+    start = level if level is not None else 0
+    if level is not None or window.over_threshold(messages, schemas):
+        for attempt in range(start, window.overflow_retries + 1):
+            compacted = await compaction.compact(
+                messages, schemas, window, pinned=pinned, level=attempt, options=options
+            )
+            if compacted is not None:
+                messages[:] = compacted.messages
+            if compacted is None or window.measure(messages, schemas) <= window.capacity.usable:
+                break
+        after = window.measure(messages, schemas)
+        if after < before:
+            logger.info("compacted the working context: ~%d -> ~%d tokens", before, after)
+            events.append(ViewTransformEvent(rung=COMPACTION_RUNG, dropped_refs=[]))
+            events.append(StatusEvent(label=_compacted_label(before, after, window)))
+    after = window.measure(messages, schemas)
+    if after <= window.capacity.usable:
+        return events, True
+    events.append(StatusEvent(label=_does_not_fit_label(after, len(schemas), window)))
+    return events, False
+
+
+def _compacted_label(before: int, after: int, window: compaction.Window) -> str:
+    usable = window.capacity.usable
+    return (
+        f"compacted the working context from ~{before} to ~{after} of {usable} usable tokens; "
+        "the full history stays in the session log"
+    )
+
+
+def _does_not_fit_label(needed: int, tools: int, window: compaction.Window) -> str:
+    cap = window.capacity
+    return (
+        f"the request does not fit: the system prompt, {tools} tool spec(s) and the latest request need "
+        f"~{needed} tokens, and {cap.usable} are usable (context limit {cap.limit}, output reserve "
+        f"{cap.output_reserve}, margin {cap.safety_margin}). Turn tools off or raise llm.context_window."
+    )
+
+
+def _truncated_label(usage: dict[str, Any] | None) -> str:
+    completion = (usage or {}).get("completion_tokens")
+    spent = f" after {completion} tokens" if isinstance(completion, int) else ""
+    return (
+        f"the reply hit the output token limit{spent} and was cut off (the input fit; this is not a context overflow)"
+    )
+
+
 class _Hop:
     """Accumulate one streamed completion."""
 
     def __init__(self) -> None:
         self.text = ""
         self.truncated = False
+        # Kept from the Finish delta: the provider's token counts calibrate the estimate.
+        # Any: SGLang sends some *_tokens_details as None, so values are not all ints.
+        self.usage: dict[str, Any] | None = None
+        self.finish_reason: str | None = None
         self._calls: dict[int, _PartialCall] = {}
 
     def absorb(self, delta: model_client.Delta) -> Event | None:
@@ -388,6 +512,8 @@ class _Hop:
         elif isinstance(delta, model_client.Finish):
             # "length" means max_tokens truncated the reply.
             self.truncated = delta.reason == "length"
+            self.finish_reason = delta.reason
+            self.usage = delta.usage
         return None
 
     def finish(self, seen_ids: set[str]) -> list[_PartialCall]:

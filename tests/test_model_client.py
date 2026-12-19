@@ -357,6 +357,21 @@ async def test_falsy_config_values_are_honoured(monkeypatch):
     assert completions.kwargs["temperature"] == 0.0
 
 
+@pytest.mark.asyncio
+async def test_generate_clamps_max_tokens_below_a_small_context_limit(monkeypatch):
+    """A max_tokens above the serving cap would leave no room for input; the wire gets the clamp."""
+    from model_module import context
+
+    completions = _FakeCompletions(lambda n: _Stream([_chunk(content="ok", finish="stop")]))
+    monkeypatch.setattr(mc, "get_client", lambda: SimpleNamespace(chat=SimpleNamespace(completions=completions)))
+    small = {"llm.context_window": 7823, "llm.max_tokens": 8192}
+    monkeypatch.setattr(context, "_cfg", lambda k, d=None: small.get(k, _real_cfg(k, d)))
+
+    await _drain()
+
+    assert completions.kwargs["max_tokens"] == int(7823 * context.DEFAULT_MAX_OUTPUT_FRACTION)
+
+
 @pytest.mark.parametrize("bad_value", [-1, "hot"])
 @pytest.mark.asyncio
 async def test_bad_max_retries_still_raises_model_error(monkeypatch, bad_value):
@@ -429,6 +444,44 @@ def test_overflow_is_recognised_from_the_prose_alone():
         exc = BadRequestError.__new__(BadRequestError)
         Exception.__init__(exc, wording)
         assert mc._classify(exc, "interactive").kind == "context_overflow", wording
+
+
+def _bad_request(wording):
+    from openai import BadRequestError
+
+    exc = BadRequestError.__new__(BadRequestError)
+    Exception.__init__(exc, wording)
+    return exc
+
+
+@pytest.mark.parametrize(
+    "wording",
+    [
+        "The input (11044 tokens) exceeds the maximum allowed length (7817 tokens)",
+        "This model's maximum context length is 40960 tokens",
+        "Error code: context_length_exceeded",
+        "prompt is too long: 210000 tokens > 200000 maximum",
+        "input tokens exceed the configured limit",
+        "Requested token count exceeds the model's maximum context length",
+    ],
+)
+def test_classify_recognises_input_overflow_wordings(wording):
+    assert mc._classify(_bad_request(wording), "interactive").kind == "context_overflow", wording
+
+
+def test_classify_a_kv_cache_limit_is_not_an_input_overflow():
+    """Compacting the input does not fix a full KV cache, so it is not called an overflow."""
+    exc = _bad_request("Request exceeds the maximum allowed length of the KV cache token pool")
+
+    assert mc._classify(exc, "interactive").kind != "context_overflow"
+
+
+def test_classify_a_413_is_an_input_overflow():
+    from openai import APIStatusError
+
+    exc = APIStatusError("payload too large", response=_response(413), body=None)
+
+    assert mc._classify(exc, "interactive").kind == "context_overflow"
 
 
 # --- transient errors retry, permanent ones do not ------------------------------
